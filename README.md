@@ -10,6 +10,15 @@ This repository contains plugins for strongSwan that implement quantum key distr
 
 The plugins support different configuration options:
 
+The pure QKD plugin links directly to the QKD ETSI API C wrapper. It supports
+both the API-specific library names produced by a dual-API wrapper installation
+and the historical library name produced by a single-API installation. The
+QKD-KEM plugin obtains QKD keys through the QKD-KEM provider and does not link
+the wrapper or provider module as a normal library. It asks OpenSSL to load
+`qkdkemprovider` at runtime.
+The `--with-qkd-kem-provider` directory is used as OpenSSL's provider search
+path unless `OPENSSL_MODULES` is set at runtime.
+
 **QKD Initiation Mode:**
 
 - `--with-qkd-initiation-mode=client` (default): Client initiates QKD key exchange
@@ -19,6 +28,15 @@ The plugins support different configuration options:
 
 - `--with-etsi-api-version=014` (default): Use ETSI GS QKD 014 API
 - `--with-etsi-api-version=004`: Use ETSI GS QKD 004 API
+
+ETSI 014 key sizes are expressed in bits. The adapter requests 256 bits for its
+32-byte shared secret. ETSI 004 `OPEN_CONNECT` status 1 is a successful stream
+reservation whose peer has not connected yet; QoS status 7 is a counterproposal
+and is not treated as an established connection.
+
+The wrapper's simulated backends keep state in one process. A real strongSwan
+exchange runs its peers in separate processes and therefore requires a shared
+ETSI 004/014 KME backend rather than the in-process simulator.
 
 
 ### Building the Plugins
@@ -41,7 +59,7 @@ Configure the build system:
 ./configure --with-strongswan-headers=/usr/include/strongswan \
             --with-plugin-dir=/usr/lib/ipsec/plugins \
             --with-qkd-etsi-api=/usr/local \
-            --with-qkd-kem-provider=/usr/local \
+            --with-qkd-kem-provider=/usr/local/lib/ossl-modules \
             --with-qkd-initiation-mode=client \
             --with-etsi-api-version=014
 ```

@@ -119,6 +119,13 @@ static bool load_provider_to_context(OSSL_LIB_CTX *libctx,
         return false;
     }
 
+    if (!modules_dir &&
+        !OSSL_PROVIDER_set_default_search_path(libctx, QKD_KEM_PROVIDER_DIR)) {
+        DBG1(DBG_LIB, "QKD-KEM: failed to set provider search path to '%s'",
+             QKD_KEM_PROVIDER_DIR);
+        return false;
+    }
+
     if (!OSSL_PROVIDER_load(libctx, modulename)) {
         DBG1(DBG_LIB, "QKD-KEM: failed to load provider '%s'", modulename);
         return false;

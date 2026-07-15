@@ -47,7 +47,7 @@ AC_ARG_ENABLE([qkd-kem],
     [enable_qkd_kem=yes])
 AM_CONDITIONAL([ENABLE_QKD_KEM], [test "x$enable_qkd_kem" = "xyes"])
 
-# Check for OpenSSL - required by qkd-kem
+# Check for OpenSSL - required by both adapters
 PKG_CHECK_MODULES([openssl], [openssl >= 1.1.0],
     [
         AC_SUBST(OPENSSL_CFLAGS, $openssl_CFLAGS)
@@ -62,8 +62,8 @@ PKG_CHECK_MODULES([openssl], [openssl >= 1.1.0],
                 openssl=true
             ],
             [
-                if test "x$enable_qkd_kem" = "xyes"; then
-                    AC_MSG_ERROR([OpenSSL library not found, required for QKD-KEM plugin])
+                if test "x$enable_qkd" = "xyes" || test "x$enable_qkd_kem" = "xyes"; then
+                    AC_MSG_ERROR([OpenSSL library not found, required for the enabled QKD plugins])
                 else
                     AC_MSG_WARN([OpenSSL library not found, QKD-KEM plugin will not work if enabled])
                 fi
@@ -72,8 +72,8 @@ PKG_CHECK_MODULES([openssl], [openssl >= 1.1.0],
         AC_CHECK_HEADER([openssl/evp.h],
             [],
             [
-                if test "x$enable_qkd_kem" = "xyes"; then
-                    AC_MSG_ERROR([OpenSSL headers not found, required for QKD-KEM plugin])
+                if test "x$enable_qkd" = "xyes" || test "x$enable_qkd_kem" = "xyes"; then
+                    AC_MSG_ERROR([OpenSSL headers not found, required for the enabled QKD plugins])
                 else
                     AC_MSG_WARN([OpenSSL headers not found, QKD-KEM plugin will not work if enabled])
                 fi
@@ -119,31 +119,61 @@ fi
 
 AM_CONDITIONAL([ETSI_004_API], [test "x$etsi_api_version" = "x004"])
 
-# Set QKD ETSI API flags
-QKD_ETSI_API_CFLAGS="-I${qkd_etsi_api}/include -I${qkd_etsi_api}/include/qkd-etsi-api-c-wrapper"
-QKD_ETSI_API_LIBS="-L${qkd_etsi_api}/lib -lqkd-etsi-api-c-wrapper"
+# Set QKD ETSI API flags. Dual-API wrapper installations use API-specific
+# library names; single-API installations retain the historical name.
+QKD_ETSI_API_CFLAGS="-I${qkd_etsi_api}/include"
+if test "x$etsi_api_version" = "x004"; then
+    qkd_etsi_api_candidates="qkd-etsi004-api-c-wrapper qkd-etsi-api-c-wrapper"
+else
+    qkd_etsi_api_candidates="qkd-etsi014-api-c-wrapper qkd-etsi-api-c-wrapper"
+fi
+QKD_ETSI_API_LIBS=""
 AC_SUBST([QKD_ETSI_API_CFLAGS])
-AC_SUBST([QKD_ETSI_API_LIBS])
 
 # Check for QKD ETSI API
 AC_MSG_CHECKING([for QKD ETSI API])
 saved_CFLAGS=$CFLAGS
 saved_LIBS=$LIBS
 CFLAGS="$CFLAGS $QKD_ETSI_API_CFLAGS"
-LIBS="$LIBS $QKD_ETSI_API_LIBS"
-AC_LINK_IFELSE(
-    [AC_LANG_PROGRAM(
-        [[#include <qkd-etsi-api-c-wrapper/QKD_ETSI_API_C_Wrapper.h>]],
-        [[void *api = NULL; QKD_open(&api);]])],
-    [AC_MSG_RESULT([yes])
-     AC_DEFINE([HAVE_QKD_ETSI_API], [1], [Define if QKD ETSI API is available])],
-    [AC_MSG_RESULT([no])
-     if test "x$enable_qkd" = "xyes"; then
-         AC_MSG_WARN([QKD ETSI API not found. QKD plugin may not work correctly.])
-     fi]
-)
+qkd_etsi_api_found=no
+for qkd_etsi_api_library in $qkd_etsi_api_candidates; do
+    LIBS="$saved_LIBS -L${qkd_etsi_api}/lib -L${qkd_etsi_api}/lib64 -l${qkd_etsi_api_library}"
+    if test "x$etsi_api_version" = "x004"; then
+        AC_LINK_IFELSE(
+            [AC_LANG_PROGRAM(
+                [[#include <qkd-etsi-api-c-wrapper/etsi004/api.h>]],
+                [[struct qkd_qos_s qos = {0};
+                  unsigned char id[QKD_KSID_SIZE] = {0};
+                  uint32_t status = 0;
+                  return OPEN_CONNECT("source", "destination", &qos, id, &status);]])],
+            [qkd_etsi_api_found=yes],
+            [qkd_etsi_api_found=no])
+    else
+        AC_LINK_IFELSE(
+            [AC_LANG_PROGRAM(
+                [[#include <qkd-etsi-api-c-wrapper/etsi014/api.h>]],
+                [[qkd_status_t status = {0};
+                  return GET_STATUS("kme", "sae", &status);]])],
+            [qkd_etsi_api_found=yes],
+            [qkd_etsi_api_found=no])
+    fi
+    if test "x$qkd_etsi_api_found" = "xyes"; then
+        QKD_ETSI_API_LIBS="-L${qkd_etsi_api}/lib -L${qkd_etsi_api}/lib64 -l${qkd_etsi_api_library}"
+        break
+    fi
+done
+if test "x$qkd_etsi_api_found" = "xyes"; then
+    AC_MSG_RESULT([yes ($qkd_etsi_api_library)])
+    AC_DEFINE([HAVE_QKD_ETSI_API], [1], [Define if QKD ETSI API is available])
+else
+    AC_MSG_RESULT([no])
+    if test "x$enable_qkd" = "xyes"; then
+        AC_MSG_ERROR([QKD ETSI API not found for ETSI $etsi_api_version])
+    fi
+fi
 CFLAGS=$saved_CFLAGS
 LIBS=$saved_LIBS
+AC_SUBST([QKD_ETSI_API_LIBS])
 
 # Check compatibility between QKD initiation mode and ETSI API version
 if test "x$qkd_initiation_mode" = "xserver" && test "x$etsi_api_version" = "x004"; then
@@ -160,32 +190,21 @@ AC_ARG_WITH([qkd-kem-provider],
     [qkd_kem_provider="$withval"],
     [qkd_kem_provider="/usr/local/lib/ossl-modules"])
 AC_SUBST([qkd_kem_provider])
+AC_DEFINE_UNQUOTED([QKD_KEM_PROVIDER_DIR], ["$qkd_kem_provider"],
+    [Directory containing the QKD-KEM OpenSSL provider module])
 
-# Set QKD-KEM Provider flags
-QKD_KEM_PROVIDER_CFLAGS="-I${qkd_kem_provider}/include"
-QKD_KEM_PROVIDER_LIBS="${qkd_kem_provider}/qkdkemprovider.so"
-AC_SUBST([QKD_KEM_PROVIDER_CFLAGS])
-AC_SUBST([QKD_KEM_PROVIDER_LIBS])
-
-# Check for QKD-KEM Provider
+# The QKD-KEM plugin loads the provider through OpenSSL at runtime; it does not
+# include provider-private headers or link the module as a normal library.
 AC_MSG_CHECKING([for QKD-KEM Provider])
-saved_CFLAGS=$CFLAGS
-saved_LIBS=$LIBS
-CFLAGS="$CFLAGS $QKD_KEM_PROVIDER_CFLAGS"
-LIBS="$LIBS $QKD_KEM_PROVIDER_LIBS"
-AC_LINK_IFELSE(
-    [AC_LANG_PROGRAM(
-        [[#include <qkd-kem-provider/QKD_KEM_Provider.h>]],
-        [[void *provider = NULL; QKD_KEM_open(&provider);]])],
-    [AC_MSG_RESULT([yes])
-     AC_DEFINE([HAVE_QKD_KEM_PROVIDER], [1], [Define if QKD-KEM Provider is available])],
-    [AC_MSG_RESULT([no])
-     if test "x$enable_qkd_kem" = "xyes"; then
-         AC_MSG_WARN([QKD-KEM Provider not found. QKD-KEM plugin may not work correctly.])
-     fi]
-)
-CFLAGS=$saved_CFLAGS
-LIBS=$saved_LIBS
+if test -f "${qkd_kem_provider}/qkdkemprovider.so"; then
+    AC_MSG_RESULT([yes])
+    AC_DEFINE([HAVE_QKD_KEM_PROVIDER], [1], [Define if QKD-KEM Provider is available])
+else
+    AC_MSG_RESULT([no])
+    if test "x$enable_qkd_kem" = "xyes"; then
+        AC_MSG_ERROR([QKD-KEM Provider module not found in $qkd_kem_provider])
+    fi
+fi
 
 # Define directories to process
 AC_CONFIG_FILES([

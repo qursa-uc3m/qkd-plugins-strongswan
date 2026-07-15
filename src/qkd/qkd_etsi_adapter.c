@@ -8,6 +8,7 @@
  * QKD ETSI API
  */
 #include "qkd_etsi_adapter.h"
+#include <limits.h>
 #include <openssl/bio.h>
 #include <openssl/buffer.h>
 #include <openssl/evp.h>
@@ -55,6 +56,15 @@ struct qkd_handle_t {
 #define ENV_SLAVE_SAE "QKD_SLAVE_SAE"
 #endif
 
+static char *duplicate_string(const char *value) {
+    size_t size = strlen(value) + 1U;
+    char *copy = malloc(size);
+
+    if (copy)
+        memcpy(copy, value, size);
+    return copy;
+}
+
 void qkd_print_key_id(const char *prefix, chunk_t key_id) {
     char hex[256] = "";
     chunk_to_hex(key_id, hex, FALSE);
@@ -62,10 +72,15 @@ void qkd_print_key_id(const char *prefix, chunk_t key_id) {
 }
 
 void qkd_print_key(const char *prefix, chunk_t key) {
-    char hex[2048] = "";
-    chunk_to_hex(key, hex, FALSE);
-    DBG1(DBG_LIB, "QKD_plugin: %s key: %s", prefix, hex);
+    DBG1(DBG_LIB, "QKD_plugin: %s key: %zu bytes", prefix, key.len);
 }
+
+#ifdef ETSI_004_API
+static bool open_connect_succeeded(uint32_t result, uint32_t status) {
+    return result == status && (status == QKD_STATUS_SUCCESS ||
+                                status == QKD_STATUS_PEER_NOT_CONNECTED);
+}
+#endif
 
 #ifdef ETSI_014_API
 static int encode_UUID(const char *uuid_str, unsigned char bin[16]) {
@@ -79,25 +94,46 @@ static void decode_UUID(const unsigned char bin[16], char uuid_str[37]) {
 }
 
 static unsigned char *base64_decode(const char *in, size_t *outlen) {
+    if (!in || !outlen)
+        return NULL;
+
+    *outlen = 0;
+    size_t inlen = strlen(in);
+    if (inlen == 0 || inlen > INT_MAX)
+        return NULL;
+
     BIO *b64 = BIO_new(BIO_f_base64());
     BIO *bmem = BIO_new_mem_buf((void *)in, -1);
-    if (!bmem) {
-        BIO_free_all(b64);
+    if (!b64 || !bmem) {
+        BIO_free(b64);
+        BIO_free(bmem);
         return NULL;
     }
     bmem = BIO_push(b64, bmem);
     BIO_set_flags(bmem, BIO_FLAGS_BASE64_NO_NL);
 
-    size_t inlen = strlen(in);
     unsigned char *out = malloc(inlen);
-    *outlen = BIO_read(bmem, out, inlen);
+    if (!out) {
+        BIO_free_all(bmem);
+        return NULL;
+    }
+
+    int decoded_length = BIO_read(bmem, out, (int)inlen);
     BIO_free_all(bmem);
 
-    if (*outlen <= 0) {
+    if (decoded_length <= 0) {
         free(out);
         return NULL;
     }
+    *outlen = (size_t)decoded_length;
     return out;
+}
+
+static void clear_free(void *buffer, size_t size) {
+    if (!buffer)
+        return;
+    OPENSSL_cleanse(buffer, size);
+    free(buffer);
 }
 #endif /* ETSI_014_API */
 
@@ -142,10 +178,16 @@ bool qkd_open(qkd_handle_t *handle) {
         return FALSE;
     }
 
-    (*handle)->master_kme = strdup(master_kme);
-    (*handle)->slave_kme = strdup(slave_kme);
-    (*handle)->master_sae = strdup(master_sae);
-    (*handle)->slave_sae = strdup(slave_sae);
+    (*handle)->master_kme = duplicate_string(master_kme);
+    (*handle)->slave_kme = duplicate_string(slave_kme);
+    (*handle)->master_sae = duplicate_string(master_sae);
+    (*handle)->slave_sae = duplicate_string(slave_sae);
+    if (!(*handle)->master_kme || !(*handle)->slave_kme ||
+        !(*handle)->master_sae || !(*handle)->slave_sae) {
+        qkd_close(*handle);
+        *handle = NULL;
+        return FALSE;
+    }
 
     DBG1(DBG_LIB, "QKD_plugin: ETSI 014 configuration:");
     DBG1(DBG_LIB, "  Backend: %s", backend_name);
@@ -168,8 +210,13 @@ bool qkd_open(qkd_handle_t *handle) {
         return FALSE;
     }
 
-    (*handle)->source_uri = strdup(source_uri);
-    (*handle)->dest_uri = strdup(dest_uri);
+    (*handle)->source_uri = duplicate_string(source_uri);
+    (*handle)->dest_uri = duplicate_string(dest_uri);
+    if (!(*handle)->source_uri || !(*handle)->dest_uri) {
+        qkd_close(*handle);
+        *handle = NULL;
+        return FALSE;
+    }
 
     DBG1(DBG_LIB, "QKD_plugin: ETSI 004 configuration:");
     DBG1(DBG_LIB, "  Backend: %s", backend_name);
@@ -215,8 +262,7 @@ bool qkd_close(qkd_handle_t handle) {
         uint32_t status;
         uint32_t result = CLOSE(handle->key_id.ptr, &status);
 
-        if (result == 0 && (status == QKD_STATUS_SUCCESS ||
-                            status == QKD_STATUS_PEER_NOT_CONNECTED)) {
+        if (result == status && status == QKD_STATUS_SUCCESS) {
             handle->is_connected = FALSE;
             DBG1(DBG_LIB,
                  "QKD_plugin: ETSI 004 connection closed successfully");
@@ -267,7 +313,7 @@ bool qkd_get_stored_key_id(qkd_handle_t handle, chunk_t *key_id) {
     }
 
     *key_id = chunk_clone(handle->key_id);
-    return TRUE;
+    return key_id->ptr != NULL;
 }
 
 bool qkd_set_key_id(qkd_handle_t handle, chunk_t key_id) {
@@ -282,6 +328,8 @@ bool qkd_set_key_id(qkd_handle_t handle, chunk_t key_id) {
 
     chunk_clear(&handle->key_id);
     handle->key_id = chunk_clone(key_id);
+    if (!handle->key_id.ptr)
+        return FALSE;
 
 #ifdef ETSI_004_API
     /* For ETSI 004, Bob would initiate connection here using the key ID */
@@ -295,9 +343,7 @@ bool qkd_set_key_id(qkd_handle_t handle, chunk_t key_id) {
         uint32_t result = OPEN_CONNECT(handle->source_uri, handle->dest_uri,
                                        &handle->qos, key_stream_id, &status);
 
-        if (result != 0 || (status != QKD_STATUS_SUCCESS &&
-                            status != QKD_STATUS_PEER_NOT_CONNECTED &&
-                            status != QKD_STATUS_QOS_NOT_MET)) {
+        if (!open_connect_succeeded(result, status)) {
             DBG1(DBG_LIB,
                  "QKD_plugin: Failed to establish ETSI 004 connection as "
                  "responder, result=%u, status=%u",
@@ -308,11 +354,6 @@ bool qkd_set_key_id(qkd_handle_t handle, chunk_t key_id) {
         handle->is_connected = TRUE;
         DBG1(DBG_LIB,
              "QKD_plugin: ETSI 004 connection established as responder");
-
-        if (status == QKD_STATUS_QOS_NOT_MET) {
-            DBG1(DBG_LIB, "QKD_plugin: Connection established with adjusted "
-                          "QoS parameters");
-        }
     }
 #endif
 
@@ -339,9 +380,7 @@ bool qkd_get_key_id(qkd_handle_t handle, chunk_t *key_id) {
         uint32_t result = OPEN_CONNECT(handle->source_uri, handle->dest_uri,
                                        &handle->qos, key_stream_id, &status);
 
-        if (result != 0 || (status != QKD_STATUS_SUCCESS &&
-                            status != QKD_STATUS_PEER_NOT_CONNECTED &&
-                            status != QKD_STATUS_QOS_NOT_MET)) {
+        if (!open_connect_succeeded(result, status)) {
             DBG1(DBG_LIB,
                  "QKD_plugin: Failed to establish ETSI 004 connection, "
                  "result=%u, status=%u",
@@ -353,26 +392,31 @@ bool qkd_get_key_id(qkd_handle_t handle, chunk_t *key_id) {
 
         chunk_clear(&handle->key_id);
         handle->key_id = chunk_alloc(QKD_KEY_ID_SIZE);
+        if (!handle->key_id.ptr)
+            return FALSE;
         memcpy(handle->key_id.ptr, key_stream_id, QKD_KEY_ID_SIZE);
 
         *key_id = chunk_clone(handle->key_id);
+        if (!key_id->ptr)
+            return FALSE;
 
         qkd_print_key_id("Generated (ETSI 004)", handle->key_id);
-
-        if (status == QKD_STATUS_QOS_NOT_MET) {
-            DBG1(DBG_LIB, "QKD_plugin: Connection established with adjusted "
-                          "QoS parameters");
-        }
 
         return TRUE;
     } else {
         /* Already connected, just return the stored key ID */
         *key_id = chunk_clone(handle->key_id);
+        if (!key_id->ptr)
+            return FALSE;
         qkd_print_key_id("Existing (ETSI 004)", handle->key_id);
         return TRUE;
     }
 
 #elif defined(ETSI_014_API)
+    bool success = FALSE;
+    unsigned char *key_id_data = NULL;
+    unsigned char *decoded_key = NULL;
+    size_t outlen = 0;
     qkd_key_request_t request;
     qkd_key_container_t container;
 
@@ -380,7 +424,7 @@ bool qkd_get_key_id(qkd_handle_t handle, chunk_t *key_id) {
     memset(&container, 0, sizeof(container));
 
     request.number = 1;
-    request.size = QKD_KEY_SIZE;
+    request.size = QKD_KEY_SIZE_BITS;
 
     uint32_t status =
         GET_KEY(handle->master_kme, handle->slave_sae, &request, &container);
@@ -389,40 +433,41 @@ bool qkd_get_key_id(qkd_handle_t handle, chunk_t *key_id) {
         DBG1(DBG_LIB,
              "QKD_plugin: Failed to obtain key from QKD system, status: %u",
              status);
-        return FALSE;
+        goto cleanup_get_key_id;
     }
 
     DBG1(DBG_LIB, "QKD_plugin: Successfully obtained key from QKD system");
 
     if (container.key_count <= 0 || !container.keys) {
         DBG1(DBG_LIB, "QKD_plugin: No keys returned");
-        return FALSE;
+        goto cleanup_get_key_id;
     }
 
     qkd_key_t *first_key = &container.keys[0];
 
     if (!first_key->key_ID) {
         DBG1(DBG_LIB, "QKD_plugin: No key ID in the returned key");
-        return FALSE;
+        goto cleanup_get_key_id;
     }
 
-    unsigned char *key_id_data = malloc(QKD_KEY_ID_SIZE);
+    key_id_data = malloc(QKD_KEY_ID_SIZE);
     if (!key_id_data) {
-        return FALSE;
+        goto cleanup_get_key_id;
     }
 
     if (encode_UUID(first_key->key_ID, key_id_data) != 0) {
         DBG1(DBG_LIB, "QKD_plugin: Failed to encode UUID");
-        free(key_id_data);
-        return FALSE;
+        goto cleanup_get_key_id;
     }
 
-    size_t outlen = 0;
-    unsigned char *decoded_key = base64_decode(first_key->key, &outlen);
+    decoded_key = base64_decode(first_key->key, &outlen);
     if (!decoded_key) {
         DBG1(DBG_LIB, "QKD_plugin: Base64 decode failed");
-        free(key_id_data);
-        return FALSE;
+        goto cleanup_get_key_id;
+    }
+    if (outlen != QKD_KEY_SIZE) {
+        DBG1(DBG_LIB, "QKD_plugin: Unexpected key size: %zu", outlen);
+        goto cleanup_get_key_id;
     }
 
     chunk_clear(&handle->key_id);
@@ -430,12 +475,20 @@ bool qkd_get_key_id(qkd_handle_t handle, chunk_t *key_id) {
 
     handle->key_id = chunk_create(key_id_data, QKD_KEY_ID_SIZE);
     handle->key = chunk_create(decoded_key, outlen);
+    key_id_data = NULL;
+    decoded_key = NULL;
 
     qkd_print_key_id("Generated", handle->key_id);
 
     *key_id = chunk_clone(handle->key_id);
 
-    return TRUE;
+    success = TRUE;
+
+cleanup_get_key_id:
+    free(key_id_data);
+    clear_free(decoded_key, outlen);
+    qkd_key_container_free(&container);
+    return success;
 #else
     DBG1(DBG_LIB, "QKD_plugin: No QKD API implementation available");
     return FALSE;
@@ -475,8 +528,8 @@ bool qkd_get_key(qkd_handle_t handle) {
     uint32_t result =
         GET_KEY(handle->key_id.ptr, &index, key_buffer, &metadata, &status);
 
-    if (result != 0 || (status != QKD_STATUS_SUCCESS &&
-                        status != QKD_STATUS_PEER_NOT_CONNECTED)) {
+    if (result != status || status != QKD_STATUS_SUCCESS) {
+        OPENSSL_cleanse(key_buffer, sizeof(key_buffer));
         DBG1(DBG_LIB,
              "QKD_plugin: Failed to get key from ETSI 004 API, result=%u, "
              "status=%u",
@@ -487,11 +540,15 @@ bool qkd_get_key(qkd_handle_t handle) {
     chunk_clear(&handle->key);
     handle->key = chunk_alloc(QKD_KEY_SIZE);
     memcpy(handle->key.ptr, key_buffer, QKD_KEY_SIZE);
+    OPENSSL_cleanse(key_buffer, sizeof(key_buffer));
 
     qkd_print_key("Retrieved (ETSI 004)", handle->key);
     return TRUE;
 
 #elif defined(ETSI_014_API)
+    bool success = FALSE;
+    unsigned char *decoded_key = NULL;
+    size_t outlen = 0;
     qkd_key_ids_t key_ids;
     qkd_key_container_t container;
 
@@ -499,7 +556,7 @@ bool qkd_get_key(qkd_handle_t handle) {
     memset(&container, 0, sizeof(container));
 
     key_ids.key_ID_count = 1;
-    key_ids.key_IDs = malloc(sizeof(qkd_key_id_t));
+    key_ids.key_IDs = calloc(1, sizeof(qkd_key_id_t));
     if (!key_ids.key_IDs) {
         return FALSE;
     }
@@ -509,7 +566,7 @@ bool qkd_get_key(qkd_handle_t handle) {
 
     DBG1(DBG_LIB, "QKD_plugin: Converted key ID for API: %s", uuid_str);
 
-    key_ids.key_IDs[0].key_ID = strdup(uuid_str);
+    key_ids.key_IDs[0].key_ID = duplicate_string(uuid_str);
     if (!key_ids.key_IDs[0].key_ID) {
         free(key_ids.key_IDs);
         return FALSE;
@@ -526,36 +583,47 @@ bool qkd_get_key(qkd_handle_t handle) {
              "QKD_plugin: Failed to retrieve key with ID from QKD system, "
              "status: %u",
              status);
-        return FALSE;
+        goto cleanup_get_key;
     }
 
     DBG1(DBG_LIB, "QKD_plugin: Successfully retrieved key from QKD system");
 
     if (container.key_count <= 0 || !container.keys) {
         DBG1(DBG_LIB, "QKD_plugin: No keys returned");
-        return FALSE;
+        goto cleanup_get_key;
     }
 
     qkd_key_t *first_key = &container.keys[0];
 
-    size_t outlen = 0;
-    unsigned char *decoded_key = base64_decode(first_key->key, &outlen);
+    if (!first_key->key) {
+        DBG1(DBG_LIB, "QKD_plugin: No key data returned");
+        goto cleanup_get_key;
+    }
+
+    decoded_key = base64_decode(first_key->key, &outlen);
     if (!decoded_key) {
         DBG1(DBG_LIB, "QKD_plugin: Base64 decode failed");
-        return FALSE;
+        goto cleanup_get_key;
     }
 
     if (outlen != QKD_KEY_SIZE) {
         DBG1(DBG_LIB, "QKD_plugin: Unexpected key size from QKD system: %zu",
              outlen);
+        goto cleanup_get_key;
     }
 
     chunk_clear(&handle->key);
     handle->key = chunk_create(decoded_key, outlen);
+    decoded_key = NULL;
 
     qkd_print_key("Retrieved", handle->key);
 
-    return TRUE;
+    success = TRUE;
+
+cleanup_get_key:
+    clear_free(decoded_key, outlen);
+    qkd_key_container_free(&container);
+    return success;
 #else
     DBG1(DBG_LIB, "QKD_plugin: No QKD API implementation available");
     return FALSE;
@@ -574,7 +642,9 @@ bool qkd_get_shared_secret(qkd_handle_t handle, chunk_t *key) {
     }
 
     *key = chunk_clone(handle->key);
-    DBG1(DBG_LIB, "QKD_plugin: retrieved key of length %d from handle",
+    if (!key->ptr)
+        return FALSE;
+    DBG1(DBG_LIB, "QKD_plugin: retrieved key of length %zu from handle",
          handle->key.len);
     return TRUE;
 }

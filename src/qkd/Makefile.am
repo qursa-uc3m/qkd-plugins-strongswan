@@ -1,6 +1,7 @@
 AM_CPPFLAGS = \
 	-I$(strongswan_headers) \
 	-include /usr/lib/ipsec/include/config.h \
+	$(OPENSSL_CFLAGS) \
 	$(QKD_ETSI_API_CFLAGS)
 
 # Define which ETSI API version to use based on configure.ac settings
@@ -26,7 +27,10 @@ libqkd_etsi_adapter_la_SOURCES = \
 	qkd_etsi_adapter.h qkd_etsi_adapter.c \
 	qkd_kex.h qkd_kex.c
 
-libqkd_etsi_adapter_la_LIBADD = $(QKD_ETSI_API_LIBS) -luuid
+libqkd_etsi_adapter_la_LIBADD = \
+	$(QKD_ETSI_API_LIBS) \
+	$(OPENSSL_LIBS) \
+	-luuid
 
 # Build the plugin
 plugin_LTLIBRARIES = libstrongswan-qkd.la

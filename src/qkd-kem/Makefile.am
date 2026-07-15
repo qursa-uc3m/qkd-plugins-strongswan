@@ -1,9 +1,7 @@
 AM_CPPFLAGS = \
     -I$(strongswan_headers) \
     -include /usr/lib/ipsec/include/config.h \
-    $(OPENSSL_CFLAGS) \
-    $(QKD_ETSI_API_CFLAGS) \
-    $(QKD_KEM_PROVIDER_CFLAGS)
+    $(OPENSSL_CFLAGS)
 
 # Define whether the QKD connection is server or client initiated
 if QKD_SERVER_INITIATED
@@ -23,7 +21,4 @@ libstrongswan_qkd_kem_la_SOURCES = \
     qkd_kem_plugin.h qkd_kem_plugin.c
 
 libstrongswan_qkd_kem_la_LDFLAGS = -module -avoid-version
-libstrongswan_qkd_kem_la_LIBADD = \
-    $(QKD_ETSI_API_LIBS) \
-    $(QKD_KEM_PROVIDER_LIBS) \
-    $(OPENSSL_LIBS)
+libstrongswan_qkd_kem_la_LIBADD = $(OPENSSL_LIBS)
