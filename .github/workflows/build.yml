@@ -1,0 +1,146 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  STRONGSWAN_VERSION: "6.0.0"
+
+jobs:
+  # Builds every supported combination of initiation mode and ETSI API version.
+  # These are compile-time options that produce genuinely different code, so a
+  # green build on one of them says nothing about the others.
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: client
+            api: "014"
+          - mode: client
+            api: "004"
+          - mode: server
+            api: "014"
+          # server + 004 is rejected by configure on purpose; see reject-invalid.
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake libtool pkg-config \
+            libgmp-dev libssl-dev uuid-dev cmake git
+
+      - name: Cache strongSwan
+        id: cache-strongswan
+        uses: actions/cache@v4
+        with:
+          path: ~/strongswan-install
+          key: strongswan-${{ env.STRONGSWAN_VERSION }}-${{ runner.os }}-v1
+
+      - name: Build strongSwan with development headers
+        if: steps.cache-strongswan.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch "$STRONGSWAN_VERSION" \
+            https://github.com/strongswan/strongswan.git /tmp/strongswan
+          cd /tmp/strongswan
+          ./autogen.sh
+          ./configure --prefix=/usr --libdir=/usr/lib --libexecdir=/usr/lib \
+            --sysconfdir=/etc --with-dev-headers=/usr/include/strongswan \
+            --disable-defaults --enable-openssl --enable-pem --enable-pkcs1 \
+            --enable-pkcs8 --enable-x509 --enable-pubkey --enable-nonce \
+            --enable-random --enable-kernel-netlink --enable-socket-default \
+            --enable-vici --enable-swanctl --enable-charon --enable-ikev2
+          make -j"$(nproc)"
+          make DESTDIR=~/strongswan-install install
+
+      - name: Install strongSwan into the runner
+        run: sudo cp -a ~/strongswan-install/. /
+
+      - name: Build the QKD ETSI API wrapper
+        run: |
+          git clone --depth 1 https://github.com/qursa-uc3m/qkd-etsi-api-c-wrapper.git \
+            /tmp/wrapper
+          cmake -S /tmp/wrapper -B /tmp/wrapper/build \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DENABLE_ETSI004=ON -DENABLE_ETSI014=ON -DBUILD_TESTS=OFF
+          cmake --build /tmp/wrapper/build -j"$(nproc)"
+          sudo cmake --install /tmp/wrapper/build
+          sudo ldconfig
+
+      - name: autoreconf
+        run: autoreconf -i
+
+      - name: configure (mode=${{ matrix.mode }}, api=${{ matrix.api }})
+        run: |
+          ./configure \
+            --with-strongswan-headers=/usr/include/strongswan \
+            --with-qkd-etsi-api=/usr/local \
+            --with-qkd-initiation-mode=${{ matrix.mode }} \
+            --with-etsi-api-version=${{ matrix.api }}
+
+      - name: make (warnings are errors)
+        run: make CFLAGS="-g -O2 -Werror"
+
+      - name: Check that only the plugin entry points are exported
+        run: |
+          set -eu
+          for so in src/qkd/.libs/libstrongswan-qkd.so \
+                    src/qkd-kem/.libs/libstrongswan-qkd-kem.so; do
+            [ -f "$so" ] || continue
+            echo "== $so"
+            exported=$(nm -D --defined-only "$so" | grep -c ' T ')
+            nm -D --defined-only "$so" | grep ' T '
+            if [ "$exported" -ne 1 ]; then
+              echo "expected exactly one exported symbol, got $exported" >&2
+              exit 1
+            fi
+          done
+
+      - name: make install into a staging directory
+        run: make DESTDIR=/tmp/stage install
+
+  # configure must reject bad input instead of silently falling back to the
+  # defaults, which used to turn a typo into a build that does not interoperate.
+  reject-invalid:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake libtool pkg-config libssl-dev
+
+      - name: autoreconf
+        run: autoreconf -i
+
+      - name: Bad option values must fail
+        run: |
+          set -eu
+          for bad in "--with-etsi-api-version=14" \
+                     "--with-etsi-api-version=nonsense" \
+                     "--with-qkd-initiation-mode=serve" \
+                     "--with-qkd-initiation-mode=server --with-etsi-api-version=004"; do
+            # shellcheck disable=SC2086
+            if ./configure $bad >/tmp/out.log 2>&1; then
+              echo "configure accepted '$bad'" >&2
+              exit 1
+            fi
+            if ! grep -q "error:" /tmp/out.log; then
+              echo "configure failed on '$bad' but not with an explicit error" >&2
+              tail -20 /tmp/out.log >&2
+              exit 1
+            fi
+            echo "rejected: $bad"
+          done
