@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Copyright (C) 2024 Javier Blanco-Romero @fj-blanco (UC3M, QURSA project)
  */
@@ -8,9 +9,15 @@
 
 #include "qkd_kem_plugin.h"
 #include "qkd_kem.h"
+#include <openssl/crypto.h>
 
 #include <crypto/proposal/proposal_keywords.h>
 #include <library.h>
+
+/* Secure heap sized for a handful of concurrent exchanges; must be a power of
+ * two and is rounded up to a page by OpenSSL. */
+#define QKD_SECURE_HEAP_SIZE (1 << 17)
+#define QKD_SECURE_HEAP_MIN_ALLOC (1 << 5)
 
 typedef struct private_qkd_kem_plugin_t private_qkd_kem_plugin_t;
 
@@ -60,6 +67,33 @@ static void register_algorithm_names(void) {
                              KE_QKD_HQC_L5, 0);
 
     DBG1(DBG_LIB, "QKD_KEM_plugin: registered QKD-KEM algorithm names");
+}
+
+/*
+ * Note: strongSwan's proposal_keywords_t offers register_token() but no way to
+ * remove a token again, so the names above necessarily outlive a plugin
+ * unload. Nothing can be done about that from here.
+ */
+
+/**
+ * Make OPENSSL_secure_malloc() actually use a secure heap.
+ *
+ * Without this the shared secrets fall back to plain malloc: no mlock, so they
+ * can reach swap or a core dump. Failure is not fatal, it just restores the
+ * previous behaviour.
+ */
+static void init_secure_heap(void) {
+    if (CRYPTO_secure_malloc_initialized()) {
+        return;
+    }
+    if (CRYPTO_secure_malloc_init(QKD_SECURE_HEAP_SIZE,
+                                  QKD_SECURE_HEAP_MIN_ALLOC) != 1) {
+        DBG1(DBG_LIB, "QKD_KEM_plugin: could not enable OpenSSL's secure heap; "
+                      "shared secrets will use regular heap memory");
+        return;
+    }
+    DBG2(DBG_LIB, "QKD_KEM_plugin: OpenSSL secure heap enabled (%d bytes)",
+         QKD_SECURE_HEAP_SIZE);
 }
 
 METHOD(plugin_t, get_name, char *, private_qkd_kem_plugin_t *this) {
@@ -121,6 +155,8 @@ plugin_t *qkd_kem_plugin_create(void) {
         DBG1(DBG_LIB, "QKD_KEM_plugin: INIT failed");
         return NULL;
     }
+
+    init_secure_heap();
 
     /* Register algorithm names dynamically */
     register_algorithm_names();

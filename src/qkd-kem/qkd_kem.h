@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Copyright (C) 2024 Javier Blanco-Romero @fj-blanco (UC3M, QURSA project)
  */
@@ -5,8 +6,8 @@
 /*
  * qkd_kem.h
  */
-#ifndef QKD_KEX_H_
-#define QKD_KEX_H_
+#ifndef QKD_KEM_H_
+#define QKD_KEM_H_
 
 typedef struct qkd_kem_t qkd_kem_t;
 
@@ -90,4 +91,4 @@ struct qkd_kem_t {
 
 qkd_kem_t *qkd_kem_create(key_exchange_method_t method);
 
-#endif /** QKD_KEX_H_ @}*/
+#endif /** QKD_KEM_H_ @}*/

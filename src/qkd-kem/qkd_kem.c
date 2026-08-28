@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Copyright (C) 2024 Javier Blanco-Romero @fj-blanco (UC3M, QURSA project)
  */
@@ -12,37 +13,113 @@
 #include <openssl/evp.h>
 #include <openssl/provider.h>
 #include <stdio.h>
-#include <sys/time.h>
-#include <time.h>
 #include <utils/debug.h>
 
+#ifdef QKD_ENABLE_TIMING_LOG
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+#endif
+
+/**
+ * Largest KE payload we are willing to hand to the provider.
+ *
+ * An IKEv2 payload cannot exceed 64 KiB anyway, and neither a KEM public key
+ * nor a ciphertext of the supported algorithms comes close. Rejecting the rest
+ * up front keeps unbounded peer-controlled lengths out of the provider, which
+ * is the only component that would otherwise validate them.
+ */
+#define QKD_KEM_MAX_PAYLOAD 65535
+
 typedef struct private_qkd_kem_t private_qkd_kem_t;
+
+/**
+ * IKE role of this key exchange object.
+ *
+ * Latched on the first call: strongSwan always calls get_public_key() first on
+ * the initiator and set_public_key() first on the responder.
+ */
+typedef enum {
+    QKD_KEM_ROLE_UNKNOWN = 0,
+    QKD_KEM_ROLE_INITIATOR,
+    QKD_KEM_ROLE_RESPONDER,
+} qkd_kem_role_t;
 
 struct private_qkd_kem_t {
     qkd_kem_t public;
     key_exchange_method_t method;
     OSSL_LIB_CTX *libctx;
+    OSSL_PROVIDER *provider;
     EVP_PKEY_CTX *ctx;
     EVP_PKEY *key;
+    qkd_kem_role_t role;
     unsigned char *ciphertext;
     size_t ciphertext_len;
+    /* Size actually allocated: the *_len fields are in/out parameters that
+     * OpenSSL overwrites, so they cannot be trusted to free the buffer. */
+    size_t ciphertext_alloc;
     unsigned char *shared_secret;
     size_t shared_secret_len;
+    size_t shared_secret_alloc;
+#ifdef QKD_ENABLE_TIMING_LOG
     struct timeval create_time;
+#endif
 };
 
-#define QKD_TIMING_LOG "/tmp/plugin_timing.csv"
+/**
+ * Release the shared secret using the length it was allocated with.
+ */
+static void clear_shared_secret(private_qkd_kem_t *this) {
+    if (this->shared_secret) {
+        OPENSSL_secure_clear_free(this->shared_secret,
+                                  this->shared_secret_alloc);
+        this->shared_secret = NULL;
+    }
+    this->shared_secret_alloc = 0;
+}
 
+static void clear_ciphertext(private_qkd_kem_t *this) {
+    if (this->ciphertext) {
+        OPENSSL_free(this->ciphertext);
+        this->ciphertext = NULL;
+    }
+    this->ciphertext_alloc = 0;
+}
+
+#ifdef QKD_ENABLE_TIMING_LOG
+
+#ifndef QKD_TIMING_LOG
+#define QKD_TIMING_LOG "/var/log/strongswan-qkd-timing.csv"
+#endif
+
+/**
+ * Append one timing record.
+ *
+ * O_NOFOLLOW keeps a pre-planted symlink from redirecting charon's root-owned
+ * writes to an arbitrary file. Compiled out unless --enable-timing-log.
+ */
 static void log_time(private_qkd_kem_t *this) {
     struct timeval destroy_time;
+    int fd;
     FILE *fp;
 
     gettimeofday(&destroy_time, NULL);
 
-    fp = fopen(QKD_TIMING_LOG, "a");
-    if (fp == NULL) {
-        DBG1(DBG_LIB, "QKD_plugin: Could not open timing log file: %s",
+    fd = open(QKD_TIMING_LOG,
+              O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+              S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        DBG1(DBG_LIB, "QKD-KEM plugin: could not open timing log file: %s",
              QKD_TIMING_LOG);
+        return;
+    }
+
+    fp = fdopen(fd, "a");
+    if (!fp) {
+        close(fd);
         return;
     }
 
@@ -51,10 +128,13 @@ static void log_time(private_qkd_kem_t *this) {
             (long)destroy_time.tv_sec, (long)destroy_time.tv_usec);
 
     fclose(fp);
-
-    DBG1(DBG_LIB, "QKD_plugin: Logged timing event for method %d",
-         this->method);
 }
+
+#else /* !QKD_ENABLE_TIMING_LOG */
+
+static inline void log_time(private_qkd_kem_t *this) { (void)this; }
+
+#endif /* QKD_ENABLE_TIMING_LOG */
 
 static const char *get_kem_name(key_exchange_method_t method) {
     DBG1(DBG_LIB, "QKD-KEM plugin: get_kem_name called with method %d", method);
@@ -101,8 +181,17 @@ static const char *get_kem_name(key_exchange_method_t method) {
     }
 }
 
-static bool load_provider_to_context(OSSL_LIB_CTX *libctx,
-                                     const char *modulename) {
+/**
+ * Load the QKD-KEM provider into our library context.
+ *
+ * Returns the provider reference, which the caller owns and must release with
+ * OSSL_PROVIDER_unload(). Dropping it (as this function used to) leaks the
+ * provider and its dlopen handle on every single key exchange, because
+ * OSSL_LIB_CTX_free() cannot free a provider whose refcount is still held.
+ */
+static OSSL_PROVIDER *load_provider_to_context(OSSL_LIB_CTX *libctx,
+                                               const char *modulename) {
+    OSSL_PROVIDER *provider;
     char *config_file, *modules_dir;
 
     DBG1(DBG_LIB, "QKD-KEM plugin: loading provider '%s'", modulename);
@@ -116,49 +205,47 @@ static bool load_provider_to_context(OSSL_LIB_CTX *libctx,
 
     if (!libctx) {
         DBG1(DBG_LIB, "QKD-KEM: OpenSSL library context is NULL");
-        return false;
+        return NULL;
     }
 
     if (!modules_dir &&
         !OSSL_PROVIDER_set_default_search_path(libctx, QKD_KEM_PROVIDER_DIR)) {
         DBG1(DBG_LIB, "QKD-KEM: failed to set provider search path to '%s'",
              QKD_KEM_PROVIDER_DIR);
-        return false;
+        return NULL;
     }
 
-    if (!OSSL_PROVIDER_load(libctx, modulename)) {
+    provider = OSSL_PROVIDER_load(libctx, modulename);
+    if (!provider) {
         DBG1(DBG_LIB, "QKD-KEM: failed to load provider '%s'", modulename);
-        return false;
+        return NULL;
     }
 
     if (!OSSL_PROVIDER_available(libctx, modulename)) {
         DBG1(DBG_LIB, "QKD-KEM: provider '%s' is not available after loading",
              modulename);
-        return false;
+        OSSL_PROVIDER_unload(provider);
+        return NULL;
     }
 
-    return true;
+    return provider;
 }
 
 static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
     unsigned long err;
     char err_buf[256];
 
-#ifdef QKD_CLIENT_INITIATED
-    DBG1(DBG_LIB,
-         "QKD-KEM plugin: Bob performing encapsulation (client-initiated)");
-    DBG1(DBG_LIB, "QKD-KEM plugin: Provider will handle QKD key generation "
-                  "during encapsulation");
-#elif defined(QKD_SERVER_INITIATED)
-    DBG1(DBG_LIB,
-         "QKD-KEM plugin: Alice performing encapsulation (server-initiated)");
-    DBG1(DBG_LIB, "QKD-KEM plugin: Provider will handle QKD key generation "
-                  "during encapsulation");
-#endif
+    DBG1(DBG_LIB, "QKD-KEM plugin: performing encapsulation; the provider "
+                  "handles QKD key generation");
 
-    DBG1(DBG_LIB,
-         "QKD-KEM plugin: Bob received public key from Alice, size: %zu bytes",
+    DBG1(DBG_LIB, "QKD-KEM plugin: received peer public key, size: %zu bytes",
          value.len);
+
+    if (!value.ptr || value.len == 0 || value.len > QKD_KEM_MAX_PAYLOAD) {
+        DBG1(DBG_LIB, "QKD-KEM plugin: rejecting public key of %zu bytes",
+             value.len);
+        return FALSE;
+    }
 
     const char *kem_name = get_kem_name(this->method);
     EVP_PKEY *alice_key = NULL;
@@ -191,13 +278,14 @@ static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
                           import_params) <= 0) {
         err = ERR_get_error();
         ERR_error_string_n(err, err_buf, sizeof(err_buf));
-        DBG1(DBG_LIB, "QKD-KEM plugin: Failed to import Alice's public key: %s",
+        DBG1(DBG_LIB, "QKD-KEM plugin: Failed to import peer public key: %s",
              err_buf);
         return FALSE;
     }
 
     EVP_PKEY_CTX_free(this->ctx);
-    this->ctx = EVP_PKEY_CTX_new(alice_key, NULL);
+    /* Use our own library context: the default one has no QKD-KEM provider. */
+    this->ctx = EVP_PKEY_CTX_new_from_pkey(this->libctx, alice_key, NULL);
 
     if (!this->ctx) {
         err = ERR_get_error();
@@ -227,33 +315,29 @@ static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
         return FALSE;
     }
 
-    if (this->ciphertext) {
-        OPENSSL_free(this->ciphertext);
-        this->ciphertext = NULL;
-    }
+    clear_ciphertext(this);
+    clear_shared_secret(this);
 
-    if (this->shared_secret) {
-        OPENSSL_secure_clear_free(this->shared_secret, this->shared_secret_len);
-        this->shared_secret = NULL;
+    if (this->ciphertext_len == 0 || this->shared_secret_len == 0) {
+        DBG1(DBG_LIB, "QKD-KEM plugin: provider reported a zero-length buffer");
+        EVP_PKEY_free(alice_key);
+        return FALSE;
     }
 
     this->ciphertext = OPENSSL_malloc(this->ciphertext_len);
     this->shared_secret = OPENSSL_secure_malloc(this->shared_secret_len);
 
     if (!this->ciphertext || !this->shared_secret) {
-        if (this->ciphertext) {
-            OPENSSL_free(this->ciphertext);
-            this->ciphertext = NULL;
-        }
-        if (this->shared_secret) {
-            OPENSSL_secure_clear_free(this->shared_secret,
-                                      this->shared_secret_len);
-            this->shared_secret = NULL;
-        }
+        this->ciphertext_alloc = this->ciphertext_len;
+        this->shared_secret_alloc = this->shared_secret_len;
+        clear_ciphertext(this);
+        clear_shared_secret(this);
         DBG1(DBG_LIB, "QKD-KEM plugin: Failed to allocate buffers");
         EVP_PKEY_free(alice_key);
         return FALSE;
     }
+    this->ciphertext_alloc = this->ciphertext_len;
+    this->shared_secret_alloc = this->shared_secret_len;
 
     if (EVP_PKEY_encapsulate(this->ctx, this->ciphertext, &this->ciphertext_len,
                              this->shared_secret,
@@ -279,32 +363,28 @@ static bool set_ciphertext(private_qkd_kem_t *this, chunk_t value) {
     unsigned long err;
     char err_buf[256];
 
-#ifdef QKD_CLIENT_INITIATED
-    DBG1(DBG_LIB,
-         "QKD-KEM plugin: Alice performing decapsulation (client-initiated)");
-    DBG1(DBG_LIB, "QKD-KEM plugin: Provider will handle QKD key retrieval "
-                  "during decapsulation");
-#elif defined(QKD_SERVER_INITIATED)
-    DBG1(DBG_LIB,
-         "QKD-KEM plugin: Bob performing decapsulation (server-initiated)");
-    DBG1(DBG_LIB, "QKD-KEM plugin: Provider will handle QKD key retrieval "
-                  "during decapsulation");
-#endif
+    DBG1(DBG_LIB, "QKD-KEM plugin: performing decapsulation; the provider "
+                  "handles QKD key retrieval");
 
-    if (this->ciphertext_len == 0) {
-        this->ciphertext_len = value.len;
-        DBG1(DBG_LIB,
-             "QKD-KEM plugin: Setting expected ciphertext size to %zu bytes",
-             this->ciphertext_len);
+    /*
+     * The decapsulating side has no expected size yet, so the old
+     * "ciphertext_len == 0 then compare against itself" logic accepted any
+     * length at all. Bound it before handing peer data to the provider.
+     */
+    if (!value.ptr || value.len == 0 || value.len > QKD_KEM_MAX_PAYLOAD) {
+        DBG1(DBG_LIB, "QKD-KEM plugin: rejecting ciphertext of %zu bytes",
+             value.len);
+        return FALSE;
     }
 
-    if (value.len != this->ciphertext_len) {
+    if (this->ciphertext_len != 0 && value.len != this->ciphertext_len) {
         DBG1(DBG_LIB,
              "QKD-KEM plugin: wrong ciphertext size of %zu bytes, %zu bytes "
              "expected",
              value.len, this->ciphertext_len);
         return FALSE;
     }
+    this->ciphertext_len = value.len;
 
     if (this->ctx) {
         EVP_PKEY_CTX_free(this->ctx);
@@ -319,15 +399,15 @@ static bool set_ciphertext(private_qkd_kem_t *this, chunk_t value) {
         return FALSE;
     }
 
-    if (!EVP_PKEY_decapsulate_init(this->ctx, NULL)) {
+    if (EVP_PKEY_decapsulate_init(this->ctx, NULL) <= 0) {
         err = ERR_get_error();
         ERR_error_string_n(err, err_buf, sizeof(err_buf));
         DBG1(DBG_LIB, "QKD-KEM plugin: Decapsulate init failed: %s", err_buf);
         return FALSE;
     }
 
-    if (!EVP_PKEY_decapsulate(this->ctx, NULL, &this->shared_secret_len,
-                              value.ptr, value.len)) {
+    if (EVP_PKEY_decapsulate(this->ctx, NULL, &this->shared_secret_len,
+                             value.ptr, value.len) <= 0) {
         err = ERR_get_error();
         ERR_error_string_n(err, err_buf, sizeof(err_buf));
         DBG1(DBG_LIB,
@@ -339,9 +419,11 @@ static bool set_ciphertext(private_qkd_kem_t *this, chunk_t value) {
     DBG1(DBG_LIB, "QKD-KEM plugin: Determined shared secret length: %zu bytes",
          this->shared_secret_len);
 
-    if (this->shared_secret) {
-        OPENSSL_secure_clear_free(this->shared_secret, this->shared_secret_len);
-        this->shared_secret = NULL;
+    clear_shared_secret(this);
+
+    if (this->shared_secret_len == 0) {
+        DBG1(DBG_LIB, "QKD-KEM plugin: provider reported a zero-length secret");
+        return FALSE;
     }
 
     this->shared_secret = OPENSSL_secure_malloc(this->shared_secret_len);
@@ -350,15 +432,17 @@ static bool set_ciphertext(private_qkd_kem_t *this, chunk_t value) {
                       "shared secret");
         return FALSE;
     }
+    this->shared_secret_alloc = this->shared_secret_len;
 
-    if (!EVP_PKEY_decapsulate(this->ctx, this->shared_secret,
-                              &this->shared_secret_len, value.ptr, value.len)) {
+    if (EVP_PKEY_decapsulate(this->ctx, this->shared_secret,
+                             &this->shared_secret_len, value.ptr,
+                             value.len) <= 0) {
         err = ERR_get_error();
         ERR_error_string_n(err, err_buf, sizeof(err_buf));
         DBG1(DBG_LIB, "QKD-KEM plugin: Decapsulation failed: %s", err_buf);
 
-        OPENSSL_secure_clear_free(this->shared_secret, this->shared_secret_len);
-        this->shared_secret = NULL;
+        clear_shared_secret(this);
+        this->shared_secret_len = 0;
         return FALSE;
     }
 
@@ -371,107 +455,68 @@ static bool set_ciphertext(private_qkd_kem_t *this, chunk_t value) {
 METHOD(key_exchange_t, get_public_key, bool, private_qkd_kem_t *this,
        chunk_t *value) {
     unsigned char *pubkey = NULL;
-    size_t pubkey_len;
+    size_t pubkey_len = 0;
+    EVP_PKEY_CTX *gen_ctx;
+    const char *kem_name;
 
-    DBG1(DBG_LIB, "QKD-KEM plugin: get_public_key()");
     if (!this || !value) {
         DBG1(DBG_LIB, "QKD-KEM plugin: Invalid parameters in get_public_key");
         return FALSE;
     }
 
-#ifdef QKD_CLIENT_INITIATED
-    // Client-initiated logic: Alice sends PQ public key first, Bob responds
-    // with ciphertext
-    if (this->ciphertext) {
-        /* Bob - responder sends ciphertext back to Alice */
-        DBG1(DBG_LIB, "QKD-KEM plugin: IKE responder sending ciphertext "
-                      "(client-initiated)");
-        *value =
-            chunk_clone(chunk_create(this->ciphertext, this->ciphertext_len));
-        return TRUE;
+    if (this->role == QKD_KEM_ROLE_UNKNOWN) {
+        this->role = QKD_KEM_ROLE_INITIATOR;
+        DBG2(DBG_LIB, "QKD-KEM plugin: acting as IKE initiator");
     }
 
-    /* Alice - initiator generates PQ keypair and sends public key */
-    if (!this->key) {
-        DBG1(DBG_LIB, "QKD-KEM plugin: IKE initiator generating PQ keypair "
-                      "(client-initiated)");
-        EVP_PKEY_CTX *gen_ctx = EVP_PKEY_CTX_new_from_name(
-            this->libctx, get_kem_name(this->method), NULL);
-        if (!gen_ctx || !EVP_PKEY_keygen_init(gen_ctx) ||
-            !EVP_PKEY_generate(gen_ctx, &this->key)) {
-            EVP_PKEY_CTX_free(gen_ctx);
+    /*
+     * The direction of a KEM over IKEv2 is fixed by the exchange itself: the
+     * initiator sends the public key, the responder answers with the
+     * ciphertext. The QKD initiation mode selects which peer the provider
+     * treats as QKD master; it cannot invert the IKE roles. The two
+     * mode-specific branches this replaced were byte-for-byte identical apart
+     * from log labels, and those labels were swapped.
+     */
+    if (this->role == QKD_KEM_ROLE_RESPONDER) {
+        if (!this->ciphertext || this->ciphertext_len == 0) {
+            DBG1(DBG_LIB, "QKD-KEM plugin: no ciphertext to send");
             return FALSE;
         }
-        EVP_PKEY_CTX_free(gen_ctx);
+        *value = chunk_clone(chunk_create(this->ciphertext,
+                                          this->ciphertext_len));
+        return value->ptr != NULL;
     }
 
-#elif defined(QKD_SERVER_INITIATED)
-    // Server-initiated logic: Bob sends PQ public key first, Alice responds
-    // with ciphertext
-    if (this->ciphertext) {
-        /* Alice - initiator sends ciphertext back to Bob */
-        DBG1(DBG_LIB, "QKD-KEM plugin: IKE initiator sending ciphertext "
-                      "(server-initiated)");
-        *value =
-            chunk_clone(chunk_create(this->ciphertext, this->ciphertext_len));
-        return TRUE;
-    }
-
-    /* Bob - responder generates PQ keypair and sends public key */
     if (!this->key) {
-        DBG1(DBG_LIB, "QKD-KEM plugin: IKE responder generating PQ keypair "
-                      "(server-initiated)");
-
-        const char *kem_name = get_kem_name(this->method);
+        kem_name = get_kem_name(this->method);
         if (!kem_name) {
             DBG1(DBG_LIB, "QKD-KEM plugin: Invalid KEM method");
             return FALSE;
         }
+        DBG1(DBG_LIB, "QKD-KEM plugin: generating %s keypair", kem_name);
 
-        EVP_PKEY_CTX *gen_ctx =
-            EVP_PKEY_CTX_new_from_name(this->libctx, kem_name, NULL);
+        gen_ctx = EVP_PKEY_CTX_new_from_name(this->libctx, kem_name, NULL);
         if (!gen_ctx) {
             DBG1(DBG_LIB,
-                 "QKD-KEM plugin: Failed to create key generation context for "
-                 "%s",
+                 "QKD-KEM plugin: Failed to create key generation context "
+                 "for %s",
                  kem_name);
             return FALSE;
         }
-
-        if (!EVP_PKEY_keygen_init(gen_ctx)) {
-            DBG1(DBG_LIB,
-                 "QKD-KEM plugin: Failed to initialize key generation");
-            EVP_PKEY_CTX_free(gen_ctx);
-            return FALSE;
-        }
-
-        if (!EVP_PKEY_generate(gen_ctx, &this->key)) {
+        if (EVP_PKEY_keygen_init(gen_ctx) <= 0 ||
+            EVP_PKEY_generate(gen_ctx, &this->key) <= 0) {
             DBG1(DBG_LIB, "QKD-KEM plugin: Failed to generate keypair");
             EVP_PKEY_CTX_free(gen_ctx);
             return FALSE;
         }
-
         EVP_PKEY_CTX_free(gen_ctx);
-        DBG1(DBG_LIB, "QKD-KEM plugin: Successfully generated PQ keypair");
-    }
-#else
-#error "Must define either QKD_CLIENT_INITIATED or QKD_SERVER_INITIATED"
-#endif
-
-    // Common code for extracting and sending public key
-    // Add null check before calling EVP_PKEY_get_raw_public_key
-    if (!this->key) {
-        DBG1(DBG_LIB,
-             "QKD-KEM plugin: No key available for public key extraction");
-        return FALSE;
     }
 
-    if (!EVP_PKEY_get_raw_public_key(this->key, NULL, &pubkey_len)) {
+    if (EVP_PKEY_get_raw_public_key(this->key, NULL, &pubkey_len) <= 0 ||
+        pubkey_len == 0) {
         DBG1(DBG_LIB, "QKD-KEM plugin: Failed to get public key length");
         return FALSE;
     }
-
-    DBG1(DBG_LIB, "QKD-KEM plugin: Public key length: %zu bytes", pubkey_len);
 
     pubkey = OPENSSL_malloc(pubkey_len);
     if (!pubkey) {
@@ -480,7 +525,7 @@ METHOD(key_exchange_t, get_public_key, bool, private_qkd_kem_t *this,
         return FALSE;
     }
 
-    if (!EVP_PKEY_get_raw_public_key(this->key, pubkey, &pubkey_len)) {
+    if (EVP_PKEY_get_raw_public_key(this->key, pubkey, &pubkey_len) <= 0) {
         DBG1(DBG_LIB, "QKD-KEM plugin: Failed to extract public key");
         OPENSSL_free(pubkey);
         return FALSE;
@@ -488,67 +533,60 @@ METHOD(key_exchange_t, get_public_key, bool, private_qkd_kem_t *this,
 
     *value = chunk_clone(chunk_create(pubkey, pubkey_len));
     OPENSSL_free(pubkey);
+    if (!value->ptr) {
+        return FALSE;
+    }
 
-    DBG1(DBG_LIB, "QKD-KEM plugin: Public key sent successfully (%zu bytes)",
-         pubkey_len);
+    DBG1(DBG_LIB, "QKD-KEM plugin: public key sent (%zu bytes)", pubkey_len);
     return TRUE;
 }
 
 METHOD(key_exchange_t, set_public_key, bool, private_qkd_kem_t *this,
        chunk_t value) {
-
-    DBG1(DBG_LIB, "QKD-KEM plugin: set_public_key() (size: %zu bytes)",
-         value.len);
     if (!this) {
         return FALSE;
     }
 
-#ifdef QKD_CLIENT_INITIATED
-    // Client-initiated: Alice sends PQ public key -> Bob encapsulates -> Alice
-    // decapsulates
-    if (this->key) {
-        /* Alice's case (initiator) - receives ciphertext from Bob */
-        DBG1(DBG_LIB, "QKD-KEM plugin: IKE initiator performing decapsulation "
-                      "(client-initiated)");
-        return set_ciphertext(this, value);
+    DBG1(DBG_LIB, "QKD-KEM plugin: set_public_key() (size: %zu bytes)",
+         value.len);
+
+    if (this->role == QKD_KEM_ROLE_UNKNOWN) {
+        this->role = QKD_KEM_ROLE_RESPONDER;
+        DBG2(DBG_LIB, "QKD-KEM plugin: acting as IKE responder");
     }
 
-    /* Bob's case (responder) - receives Alice's PQ public key, performs
-     * encapsulation */
-    DBG1(DBG_LIB, "QKD-KEM plugin: IKE responder performing encapsulation "
-                  "(client-initiated)");
-    return encaps_shared_secret(this, value);
-
-#elif defined(QKD_SERVER_INITIATED)
-    // Server-initiated: Bob sends PQ public key -> Alice encapsulates -> Bob
-    // decapsulates
-    if (this->key) {
-        /* Bob's case (responder) - receives ciphertext from Alice */
-        DBG1(DBG_LIB, "QKD-KEM plugin: IKE responder performing decapsulation "
-                      "(server-initiated)");
-        return set_ciphertext(this, value);
+    if (this->role == QKD_KEM_ROLE_RESPONDER) {
+        /* We received the initiator's public key: encapsulate against it. */
+        return encaps_shared_secret(this, value);
     }
-
-    /* Alice's case (initiator) - receives Bob's PQ public key, performs
-     * encapsulation */
-    DBG1(DBG_LIB, "QKD-KEM plugin: IKE initiator performing encapsulation "
-                  "(server-initiated)");
-    return encaps_shared_secret(this, value);
-
-#else
-    // Add fallback for when compilation flags are missing
-    DBG1(DBG_LIB, "QKD-KEM plugin: ERROR - No QKD initiation mode defined!");
-    DBG1(DBG_LIB, "QKD-KEM plugin: Must compile with -DQKD_CLIENT_INITIATED or "
-                  "-DQKD_SERVER_INITIATED");
-    return FALSE;
-#endif
+    /* We are the initiator: this is the responder's ciphertext. */
+    return set_ciphertext(this, value);
 }
 
 METHOD(key_exchange_t, get_shared_secret, bool, private_qkd_kem_t *this,
        chunk_t *secret) {
-    DBG1(DBG_LIB, "QKD-KEM plugin: retrieving shared secret");
-    *secret =
-        chunk_clone(chunk_create(this->shared_secret, this->shared_secret_len));
+    chunk_t copy;
+
+    if (!this || !secret) {
+        return FALSE;
+    }
+
+    /*
+     * Without these checks a failed encapsulation or decapsulation still
+     * returned TRUE with an empty chunk, and strongSwan would derive SKEYSEED
+     * from nothing instead of aborting the exchange.
+     */
+    if (!this->shared_secret || this->shared_secret_len == 0) {
+        DBG1(DBG_LIB, "QKD-KEM plugin: no shared secret available");
+        return FALSE;
+    }
+
+    copy = chunk_clone(chunk_create(this->shared_secret,
+                                    this->shared_secret_len));
+    if (!copy.ptr) {
+        return FALSE;
+    }
+    *secret = copy;
     return TRUE;
 }
 
@@ -559,23 +597,14 @@ METHOD(key_exchange_t, get_method, key_exchange_method_t,
 }
 
 METHOD(key_exchange_t, destroy, void, private_qkd_kem_t *this) {
-    DBG1(DBG_LIB, "QKD-KEM plugin: destroy()");
-
-    log_time(this);
-
     if (!this) {
         return;
     }
 
-    if (this->shared_secret) {
-        OPENSSL_secure_clear_free(this->shared_secret, this->shared_secret_len);
-        this->shared_secret = NULL;
-    }
+    log_time(this);
 
-    if (this->ciphertext) {
-        OPENSSL_free(this->ciphertext);
-        this->ciphertext = NULL;
-    }
+    clear_shared_secret(this);
+    clear_ciphertext(this);
 
     if (this->key) {
         EVP_PKEY_free(this->key);
@@ -585,6 +614,12 @@ METHOD(key_exchange_t, destroy, void, private_qkd_kem_t *this) {
     if (this->ctx) {
         EVP_PKEY_CTX_free(this->ctx);
         this->ctx = NULL;
+    }
+
+    /* Must happen before the library context is torn down. */
+    if (this->provider) {
+        OSSL_PROVIDER_unload(this->provider);
+        this->provider = NULL;
     }
 
     if (this->libctx) {
@@ -621,10 +656,11 @@ qkd_kem_t *qkd_kem_create(key_exchange_method_t method) {
                          .destroy = _destroy,
                      },
              },
-         .method = method,
-         .libctx = OSSL_LIB_CTX_new(), // FIX: Create libctx BEFORE using it
-         .ctx = NULL, .key = NULL, .ciphertext = NULL, .ciphertext_len = 0,
-         .shared_secret = NULL, .shared_secret_len = 0);
+         .method = method, .libctx = OSSL_LIB_CTX_new(), .provider = NULL,
+         .ctx = NULL, .key = NULL, .role = QKD_KEM_ROLE_UNKNOWN,
+         .ciphertext = NULL, .ciphertext_len = 0, .ciphertext_alloc = 0,
+         .shared_secret = NULL, .shared_secret_len = 0,
+         .shared_secret_alloc = 0);
 
     // Check if libctx creation succeeded
     if (!this->libctx) {
@@ -635,7 +671,8 @@ qkd_kem_t *qkd_kem_create(key_exchange_method_t method) {
     }
 
     DBG1(DBG_LIB, "QKD-KEM plugin: before loading qkd_kem_provider");
-    if (!load_provider_to_context(this->libctx, "qkdkemprovider")) {
+    this->provider = load_provider_to_context(this->libctx, "qkdkemprovider");
+    if (!this->provider) {
         DBG1(DBG_LIB, "QKD-KEM plugin: Failed to load QKD-KEM provider");
         destroy(this);
         return NULL;
@@ -650,7 +687,17 @@ qkd_kem_t *qkd_kem_create(key_exchange_method_t method) {
         return NULL;
     }
 
+#ifdef QKD_ENABLE_TIMING_LOG
     gettimeofday(&this->create_time, NULL);
+#endif
+
+#if defined(QKD_SERVER_INITIATED)
+    DBG2(DBG_LIB, "QKD-KEM plugin: built in server-initiated QKD mode");
+#elif defined(QKD_CLIENT_INITIATED)
+    DBG2(DBG_LIB, "QKD-KEM plugin: built in client-initiated QKD mode");
+#else
+#error "Must define either QKD_CLIENT_INITIATED or QKD_SERVER_INITIATED"
+#endif
 
     DBG1(DBG_LIB, "QKD-KEM plugin: Key exchange object created successfully");
     return &this->public;
