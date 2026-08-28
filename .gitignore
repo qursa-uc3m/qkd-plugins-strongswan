@@ -2,21 +2,40 @@
 aclocal.m4
 ar-lib
 autom4te.cache/
+build-aux/
 compile
-config.*
+config.guess
+config.log
+config.status
+config.sub
 configure
+configure~
 depcomp
 install-sh
 libtool
 ltmain.sh
-m4/
 missing
+stamp-h1
+test-driver
 Makefile
 Makefile.in
+
+# libtoolize drops these into m4/; anything else in there is ours and is
+# version controlled, so the directory itself is not ignored.
+m4/libtool.m4
+m4/ltoptions.m4
+m4/ltsugar.m4
+m4/ltversion.m4
+m4/lt~obsolete.m4
 
 # Object files, libraries, and binaries
 *.o
 *.lo
 *.la
+*.so
 .libs/
 .deps/
+.dirstamp
+
+# Distribution tarballs
+*.tar.gz
