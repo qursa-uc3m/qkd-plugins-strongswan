@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Copyright (C) 2024-2025 Javier Blanco-Romero @fj-blanco (UC3M, QURSA project)
  * Copyright (C) 2024-2025 Pedro Otero-García @pedrotega (UVigo, QURSA project)
