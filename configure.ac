@@ -16,11 +16,17 @@ dnl flags.
 m4_ifndef([PKG_PROG_PKG_CONFIG],
     [m4_fatal([pkg.m4 not found: install pkg-config (pkgconf) before running autoreconf])])
 
-dnl NOTE: this project does not include its own config.h anywhere; every value
-dnl below that the sources need is passed as -D from the Makefile.am files.
-dnl AC_CONFIG_HEADERS is intentionally absent: a generated config.h would
-dnl silently do nothing, which is exactly how QKD_KEM_PROVIDER_DIR ended up
-dnl undefined at compile time.
+dnl No source includes this header, and none needs to: every value the sources
+dnl use is passed as -D from the Makefile.am files. It exists to keep autoconf's
+dnl automatic definitions -- PACKAGE_NAME and friends, the HAVE_* set, LT_OBJDIR
+dnl -- out of $(DEFS), which automake puts on every compile command line.
+dnl
+dnl That matters because AM_CPPFLAGS force-includes strongSwan's own installed
+dnl config.h, which carries the same PACKAGE_* macros with different values. On
+dnl the command line the two collide, and "PACKAGE_NAME redefined" is fatal
+dnl under the -Werror the CI builds with. With this header in place $(DEFS) is
+dnl just -DHAVE_CONFIG_H and nothing collides.
+AC_CONFIG_HEADERS([config.h])
 
 # Add archiver support for libtool libraries
 AM_PROG_AR

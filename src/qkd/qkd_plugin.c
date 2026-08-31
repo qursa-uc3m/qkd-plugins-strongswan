@@ -39,7 +39,8 @@ METHOD(plugin_t, get_features, int, private_qkd_plugin_t *this,
     };
 
     *features = f;
-    DBG1(DBG_LIB, "QKD_plugin: QKD plugin providing %d features", countof(f));
+    DBG1(DBG_LIB, "QKD_plugin: QKD plugin providing %d features",
+         (int)countof(f));
     return countof(f);
 }
 

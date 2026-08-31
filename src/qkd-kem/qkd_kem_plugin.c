@@ -127,7 +127,7 @@ METHOD(plugin_t, get_features, int, private_qkd_kem_plugin_t *this,
 
     *features = f;
     DBG1(DBG_LIB, "QKD_KEM_plugin: QKD-KEM plugin providing %d features",
-         countof(f));
+         (int)countof(f));
     return countof(f);
 }
 
