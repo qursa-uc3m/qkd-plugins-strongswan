@@ -609,6 +609,15 @@ METHOD(key_exchange_t, get_method, key_exchange_method_t,
     return this->method;
 }
 
+#ifdef TESTABLE_KE
+METHOD(key_exchange_t, set_seed, bool, private_qkd_kem_t *this, chunk_t value,
+       drbg_t *drbg) {
+    /* The secret comes from the QKD system and the KEM provider, so there is
+     * nothing here that can be seeded deterministically. */
+    return FALSE;
+}
+#endif
+
 METHOD(key_exchange_t, destroy, void, private_qkd_kem_t *this) {
     if (!this) {
         return;
@@ -667,6 +676,9 @@ qkd_kem_t *qkd_kem_create(key_exchange_method_t method) {
                          .set_public_key = _set_public_key,
                          .get_shared_secret = _get_shared_secret,
                          .destroy = _destroy,
+#ifdef TESTABLE_KE
+                         .set_seed = _set_seed,
+#endif
                      },
              },
          .method = method, .libctx = OSSL_LIB_CTX_new(), .provider = NULL,
