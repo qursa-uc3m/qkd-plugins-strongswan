@@ -123,7 +123,7 @@ static char *duplicate_string(const char *value) {
  * and enforces no bound of its own, so a chunk of any other size is refused
  * instead of being written past the end of hex[].
  */
-void qkd_print_key_id(const char *prefix, chunk_t key_id) {
+static void qkd_print_key_id(const char *prefix, chunk_t key_id) {
     char hex[2 * QKD_KEY_ID_SIZE + 1] = "";
 
     if (key_id.len != QKD_KEY_ID_SIZE) {
@@ -135,7 +135,7 @@ void qkd_print_key_id(const char *prefix, chunk_t key_id) {
     DBG3(DBG_LIB, "QKD_plugin: %s key ID: %s", prefix, hex);
 }
 
-void qkd_print_key(const char *prefix, chunk_t key) {
+static void qkd_print_key(const char *prefix, chunk_t key) {
     DBG1(DBG_LIB, "QKD_plugin: %s key: %zu bytes", prefix, key.len);
 }
 
