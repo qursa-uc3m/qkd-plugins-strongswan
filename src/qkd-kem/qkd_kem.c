@@ -71,6 +71,11 @@ struct private_qkd_kem_t {
 
 /**
  * Release the shared secret using the length it was allocated with.
+ *
+ * The *_len field is reset too, not just the pointer: get_shared_secret() and
+ * get_public_key() decide whether they hold usable material by looking at the
+ * length, so leaving a stale one behind lets a failed exchange hand out an
+ * uninitialised buffer.
  */
 static void clear_shared_secret(private_qkd_kem_t *this) {
     if (this->shared_secret) {
@@ -79,6 +84,7 @@ static void clear_shared_secret(private_qkd_kem_t *this) {
         this->shared_secret = NULL;
     }
     this->shared_secret_alloc = 0;
+    this->shared_secret_len = 0;
 }
 
 static void clear_ciphertext(private_qkd_kem_t *this) {
@@ -87,6 +93,7 @@ static void clear_ciphertext(private_qkd_kem_t *this) {
         this->ciphertext = NULL;
     }
     this->ciphertext_alloc = 0;
+    this->ciphertext_len = 0;
 }
 
 #ifdef QKD_ENABLE_TIMING_LOG
@@ -234,6 +241,7 @@ static OSSL_PROVIDER *load_provider_to_context(OSSL_LIB_CTX *libctx,
 static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
     unsigned long err;
     char err_buf[256];
+    size_t ct_len = 0, ss_len = 0;
 
     DBG1(DBG_LIB, "QKD-KEM plugin: performing encapsulation; the provider "
                   "handles QKD key generation");
@@ -305,8 +313,7 @@ static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
         return FALSE;
     }
 
-    if (EVP_PKEY_encapsulate(this->ctx, NULL, &this->ciphertext_len, NULL,
-                             &this->shared_secret_len) <= 0) {
+    if (EVP_PKEY_encapsulate(this->ctx, NULL, &ct_len, NULL, &ss_len) <= 0) {
         err = ERR_get_error();
         ERR_error_string_n(err, err_buf, sizeof(err_buf));
         DBG1(DBG_LIB, "QKD-KEM plugin: Failed to get buffer sizes: %s",
@@ -318,26 +325,28 @@ static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
     clear_ciphertext(this);
     clear_shared_secret(this);
 
-    if (this->ciphertext_len == 0 || this->shared_secret_len == 0) {
+    if (ct_len == 0 || ss_len == 0) {
         DBG1(DBG_LIB, "QKD-KEM plugin: provider reported a zero-length buffer");
         EVP_PKEY_free(alice_key);
         return FALSE;
     }
 
-    this->ciphertext = OPENSSL_malloc(this->ciphertext_len);
-    this->shared_secret = OPENSSL_secure_malloc(this->shared_secret_len);
+    this->ciphertext = OPENSSL_malloc(ct_len);
+    this->shared_secret = OPENSSL_secure_malloc(ss_len);
 
     if (!this->ciphertext || !this->shared_secret) {
-        this->ciphertext_alloc = this->ciphertext_len;
-        this->shared_secret_alloc = this->shared_secret_len;
+        this->ciphertext_alloc = ct_len;
+        this->shared_secret_alloc = ss_len;
         clear_ciphertext(this);
         clear_shared_secret(this);
         DBG1(DBG_LIB, "QKD-KEM plugin: Failed to allocate buffers");
         EVP_PKEY_free(alice_key);
         return FALSE;
     }
-    this->ciphertext_alloc = this->ciphertext_len;
-    this->shared_secret_alloc = this->shared_secret_len;
+    this->ciphertext_alloc = ct_len;
+    this->shared_secret_alloc = ss_len;
+    this->ciphertext_len = ct_len;
+    this->shared_secret_len = ss_len;
 
     if (EVP_PKEY_encapsulate(this->ctx, this->ciphertext, &this->ciphertext_len,
                              this->shared_secret,
@@ -345,6 +354,10 @@ static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
         err = ERR_get_error();
         ERR_error_string_n(err, err_buf, sizeof(err_buf));
         DBG1(DBG_LIB, "QKD-KEM plugin: Encapsulation failed: %s", err_buf);
+        /* Both buffers are allocated but hold nothing usable: drop them so the
+         * getters cannot serve uninitialised memory to IKE or to the peer. */
+        clear_ciphertext(this);
+        clear_shared_secret(this);
         EVP_PKEY_free(alice_key);
         return FALSE;
     }
@@ -362,6 +375,7 @@ static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
 static bool set_ciphertext(private_qkd_kem_t *this, chunk_t value) {
     unsigned long err;
     char err_buf[256];
+    size_t ss_len = 0;
 
     DBG1(DBG_LIB, "QKD-KEM plugin: performing decapsulation; the provider "
                   "handles QKD key retrieval");
@@ -406,8 +420,8 @@ static bool set_ciphertext(private_qkd_kem_t *this, chunk_t value) {
         return FALSE;
     }
 
-    if (EVP_PKEY_decapsulate(this->ctx, NULL, &this->shared_secret_len,
-                             value.ptr, value.len) <= 0) {
+    if (EVP_PKEY_decapsulate(this->ctx, NULL, &ss_len, value.ptr,
+                             value.len) <= 0) {
         err = ERR_get_error();
         ERR_error_string_n(err, err_buf, sizeof(err_buf));
         DBG1(DBG_LIB,
@@ -417,22 +431,23 @@ static bool set_ciphertext(private_qkd_kem_t *this, chunk_t value) {
     }
 
     DBG1(DBG_LIB, "QKD-KEM plugin: Determined shared secret length: %zu bytes",
-         this->shared_secret_len);
+         ss_len);
 
     clear_shared_secret(this);
 
-    if (this->shared_secret_len == 0) {
+    if (ss_len == 0) {
         DBG1(DBG_LIB, "QKD-KEM plugin: provider reported a zero-length secret");
         return FALSE;
     }
 
-    this->shared_secret = OPENSSL_secure_malloc(this->shared_secret_len);
+    this->shared_secret = OPENSSL_secure_malloc(ss_len);
     if (!this->shared_secret) {
         DBG1(DBG_LIB, "QKD-KEM plugin: Failed to allocate secure memory for "
                       "shared secret");
         return FALSE;
     }
-    this->shared_secret_alloc = this->shared_secret_len;
+    this->shared_secret_alloc = ss_len;
+    this->shared_secret_len = ss_len;
 
     if (EVP_PKEY_decapsulate(this->ctx, this->shared_secret,
                              &this->shared_secret_len, value.ptr,
@@ -440,9 +455,7 @@ static bool set_ciphertext(private_qkd_kem_t *this, chunk_t value) {
         err = ERR_get_error();
         ERR_error_string_n(err, err_buf, sizeof(err_buf));
         DBG1(DBG_LIB, "QKD-KEM plugin: Decapsulation failed: %s", err_buf);
-
         clear_shared_secret(this);
-        this->shared_secret_len = 0;
         return FALSE;
     }
 
