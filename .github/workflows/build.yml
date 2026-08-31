@@ -91,6 +91,19 @@ jobs:
       - name: make (warnings are errors)
         run: make CFLAGS="-g -O2 -Werror"
 
+      # The unit tests need no KME and no provider, but their expectations
+      # differ per initiation mode and ETSI API version, so they run in every
+      # leg of the matrix rather than once.
+      - name: make check
+        run: |
+          set -eu
+          if ! make check CFLAGS="-g -O2 -Werror"; then
+            echo "=== test logs ==="
+            find . -name 'test-suite.log' -print -exec cat {} \; || true
+            find . -path '*tests*' -name '*.log' -print -exec cat {} \; || true
+            exit 1
+          fi
+
       - name: Check that only the plugin entry points are exported
         run: |
           set -eu

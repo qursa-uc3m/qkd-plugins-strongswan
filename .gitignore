@@ -31,6 +31,12 @@ m4/ltsugar.m4
 m4/ltversion.m4
 m4/lt~obsolete.m4
 
+# Test binaries and the automake test harness output
+src/qkd/tests/test_qkd_kex
+src/qkd-kem/tests/test_qkd_kem
+*.log
+*.trs
+
 # Object files, libraries, and binaries
 *.o
 *.lo

@@ -73,3 +73,25 @@ libstrongswan_qkd_la_LDFLAGS = \
 	-export-symbols-regex '^qkd_plugin_create$$'
 
 libstrongswan_qkd_la_LIBADD = libqkd-etsi-adapter.la
+
+# ---------------------------------------------------------------------------
+# Tests
+#
+# qkd_kex.c reaches the QKD system only through qkd_etsi_adapter.h, so the test
+# links it against an in-memory stand-in for that adapter: no KME, no wrapper
+# library, no network. What it covers is the role and retry state machine,
+# whose expectations differ per initiation mode and ETSI API version -- which
+# is why the CI runs `make check` in every configuration it builds.
+# ---------------------------------------------------------------------------
+check_PROGRAMS = tests/test_qkd_kex
+TESTS = $(check_PROGRAMS)
+
+tests_test_qkd_kex_SOURCES = \
+	qkd_kex.h qkd_kex.c \
+	tests/stub_etsi_adapter.h tests/stub_etsi_adapter.c \
+	tests/test_qkd_kex.c
+
+# Set explicitly so automake gives the test its own objects rather than sharing
+# the libtool ones built for the plugin.
+tests_test_qkd_kex_CPPFLAGS = $(AM_CPPFLAGS)
+tests_test_qkd_kex_LDADD = $(STRONGSWAN_LIBS)
