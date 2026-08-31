@@ -108,6 +108,19 @@ make
 sudo make install
 ```
 
+### Running the tests
+
+```bash
+make check
+```
+
+The unit tests cover the key exchange role and retry logic against an in-memory
+adapter, so they need neither a KME nor the QKD-KEM provider. What they check
+depends on the initiation mode and ETSI API version the tree was configured
+with, so run them in each configuration you care about. The full exchange, with
+a real KME and provider, is covered by
+[qkd-ipsec-docker-test](https://github.com/qursa-uc3m/qkd-ipsec-docker-test).
+
 ## Runtime Configuration
 
 The QKD plugin is configured entirely through environment variables read by
@@ -125,13 +138,25 @@ never starts.** With systemd, set them in a drop-in
 | `QKD_SLAVE_SAE` | yes | SAE ID of the slave side |
 | `QKD_BACKEND` | no | Backend label for logging (default `simulated`) |
 
-> **The KME roles are pinned by this configuration, not negotiated.** The IKE
-> initiator always talks to the master KME and the responder always to the slave
-> KME, and both hosts read the same variable names. A deployment therefore only
-> works while the same peer always initiates: an IKE_SA rekey started from the
-> other end, or a reconnection in the opposite direction, uses the wrong KME/SAE
-> pair. Pin the direction (for example with `start_action`/`dpd_action`) until
-> this is addressed.
+> **The KME roles are pinned by this configuration, not negotiated.** Which peer
+> plays QKD master follows the initiation mode, not the IKE role on its own.
+> With `--with-qkd-initiation-mode=client` the IKE **initiator** is the master:
+> it requests a fresh key from `QKD_MASTER_KME_HOSTNAME` for `QKD_SLAVE_SAE`,
+> and the responder retrieves that key from `QKD_SLAVE_KME_HOSTNAME` as
+> `QKD_MASTER_SAE`. With `--with-qkd-initiation-mode=server` the two sides swap
+> and the IKE **responder** is the master. Both hosts read the same variable
+> names either way. A deployment therefore only works while the same peer always
+> initiates: an IKE_SA rekey started from the other end, or a reconnection in
+> the opposite direction, uses the wrong KME/SAE pair. Pin the direction (for
+> example with `start_action`/`dpd_action`) until this is addressed.
+
+> **The retrieving side queries the KME before IKE authentication.** A peer that
+> gets as far as sending a KE payload can make it issue a `GET_KEY_WITH_IDS`
+> request for any key ID it chooses. That peer learns nothing — the exchange
+> still fails at AUTH — but it can drive KME requests without authenticating
+> first. Rate limiting or an SAE ACL on the KME is the mitigation; the plugin
+> cannot apply one, because at that point in the exchange it does not yet know
+> who the peer is.
 
 ### ETSI 004
 
