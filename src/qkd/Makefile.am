@@ -19,6 +19,12 @@ else
 AM_CPPFLAGS += -DQKD_CLIENT_INITIATED=1
 endif
 
+# _FORTIFY_SOURCE is a preprocessor macro, so it belongs here rather than in
+# AM_CFLAGS, and it has to be undefined first: several toolchains predefine it
+# (Ubuntu's GCC uses 3 from -O1 upwards) and redefining it emits a warning that
+# the CI turns into an error with -Werror.
+AM_CPPFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2
+
 # Optional benchmarking instrumentation (--enable-timing-log)
 if ENABLE_TIMING_LOG
 AM_CPPFLAGS += -DQKD_ENABLE_TIMING_LOG=1 -DQKD_TIMING_LOG='"$(timing_log_file)"'
@@ -33,8 +39,7 @@ AM_CFLAGS = \
 	-Wextra \
 	-Wformat=2 \
 	-Wno-unused-parameter \
-	-fstack-protector-strong \
-	-D_FORTIFY_SOURCE=2
+	-fstack-protector-strong
 
 AM_LDFLAGS = \
 	-Wl,-z,relro \
