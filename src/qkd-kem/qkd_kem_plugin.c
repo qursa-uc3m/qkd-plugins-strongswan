@@ -133,6 +133,16 @@ METHOD(plugin_t, get_features, int, private_qkd_kem_plugin_t *this,
 
 METHOD(plugin_t, destroy, void, private_qkd_kem_plugin_t *this) {
     DBG2(DBG_LIB, "QKD_KEM_plugin: destroying QKD-KEM plugin");
+
+    qkd_kem_deinit();
+
+    /*
+     * OpenSSL's secure heap is deliberately left alone. It is process-wide, and
+     * anything else inside charon may still hold allocations in it, so calling
+     * CRYPTO_secure_malloc_done() from a plugin's destroy would be worse than
+     * leaving it mapped until the process exits.
+     */
+
     free(this);
 }
 
@@ -157,6 +167,18 @@ plugin_t *qkd_kem_plugin_create(void) {
     }
 
     init_secure_heap();
+
+    /*
+     * Load the provider before registering anything. proposal_keywords_t has
+     * no way to remove a token again (see the note above), so a plugin that is
+     * going to fail must not leave its algorithm names behind in charon.
+     */
+    if (!qkd_kem_init()) {
+        DBG1(DBG_LIB, "QKD_KEM_plugin: QKD-KEM provider unavailable, the "
+                      "plugin will not be loaded");
+        free(this);
+        return NULL;
+    }
 
     /* Register algorithm names dynamically */
     register_algorithm_names();

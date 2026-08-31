@@ -48,11 +48,27 @@ typedef enum {
     QKD_KEM_ROLE_RESPONDER,
 } qkd_kem_role_t;
 
+/**
+ * OpenSSL library context and QKD-KEM provider, shared by every exchange.
+ *
+ * These used to be created and torn down per key_exchange_t, which meant a
+ * dlopen()/dlclose() of the provider module on every IKE_SA, every rekey and
+ * every COOKIE or INVALID_KE_PAYLOAD retry -- with the provider's QKD backend
+ * being brought up again each time, on the critical path of the negotiation.
+ * Providers are meant to be loaded once per library context and kept; repeated
+ * unloading of a module that may hold thread-local state or atexit handlers is
+ * also a good way to crash a long-lived daemon.
+ *
+ * Set up once from qkd_kem_init() while the plugin loads (single-threaded) and
+ * only read afterwards, so no locking is needed: a loaded OSSL_LIB_CTX and
+ * OSSL_PROVIDER are safe for concurrent use from charon's worker threads.
+ */
+static OSSL_LIB_CTX *qkd_libctx;
+static OSSL_PROVIDER *qkd_provider;
+
 struct private_qkd_kem_t {
     qkd_kem_t public;
     key_exchange_method_t method;
-    OSSL_LIB_CTX *libctx;
-    OSSL_PROVIDER *provider;
     EVP_PKEY_CTX *ctx;
     EVP_PKEY *key;
     qkd_kem_role_t role;
@@ -238,6 +254,41 @@ static OSSL_PROVIDER *load_provider_to_context(OSSL_LIB_CTX *libctx,
     return provider;
 }
 
+bool qkd_kem_init(void) {
+    if (qkd_libctx) {
+        return TRUE;
+    }
+
+    qkd_libctx = OSSL_LIB_CTX_new();
+    if (!qkd_libctx) {
+        DBG1(DBG_LIB,
+             "QKD-KEM plugin: Failed to create OpenSSL library context");
+        return FALSE;
+    }
+
+    qkd_provider = load_provider_to_context(qkd_libctx, "qkdkemprovider");
+    if (!qkd_provider) {
+        DBG1(DBG_LIB, "QKD-KEM plugin: Failed to load QKD-KEM provider");
+        OSSL_LIB_CTX_free(qkd_libctx);
+        qkd_libctx = NULL;
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+void qkd_kem_deinit(void) {
+    /* The provider holds a reference on the context, so it goes first. */
+    if (qkd_provider) {
+        OSSL_PROVIDER_unload(qkd_provider);
+        qkd_provider = NULL;
+    }
+    if (qkd_libctx) {
+        OSSL_LIB_CTX_free(qkd_libctx);
+        qkd_libctx = NULL;
+    }
+}
+
 static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
     unsigned long err;
     char err_buf[256];
@@ -259,7 +310,7 @@ static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
     EVP_PKEY *alice_key = NULL;
 
     if (!this->ctx) {
-        this->ctx = EVP_PKEY_CTX_new_from_name(this->libctx, kem_name, NULL);
+        this->ctx = EVP_PKEY_CTX_new_from_name(qkd_libctx, kem_name, NULL);
         if (!this->ctx) {
             err = ERR_get_error();
             ERR_error_string_n(err, err_buf, sizeof(err_buf));
@@ -293,7 +344,7 @@ static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
 
     EVP_PKEY_CTX_free(this->ctx);
     /* Use our own library context: the default one has no QKD-KEM provider. */
-    this->ctx = EVP_PKEY_CTX_new_from_pkey(this->libctx, alice_key, NULL);
+    this->ctx = EVP_PKEY_CTX_new_from_pkey(qkd_libctx, alice_key, NULL);
 
     if (!this->ctx) {
         err = ERR_get_error();
@@ -404,7 +455,7 @@ static bool set_ciphertext(private_qkd_kem_t *this, chunk_t value) {
         EVP_PKEY_CTX_free(this->ctx);
     }
 
-    this->ctx = EVP_PKEY_CTX_new_from_pkey(this->libctx, this->key, NULL);
+    this->ctx = EVP_PKEY_CTX_new_from_pkey(qkd_libctx, this->key, NULL);
     if (!this->ctx) {
         err = ERR_get_error();
         ERR_error_string_n(err, err_buf, sizeof(err_buf));
@@ -508,7 +559,7 @@ METHOD(key_exchange_t, get_public_key, bool, private_qkd_kem_t *this,
         }
         DBG1(DBG_LIB, "QKD-KEM plugin: generating %s keypair", kem_name);
 
-        gen_ctx = EVP_PKEY_CTX_new_from_name(this->libctx, kem_name, NULL);
+        gen_ctx = EVP_PKEY_CTX_new_from_name(qkd_libctx, kem_name, NULL);
         if (!gen_ctx) {
             DBG1(DBG_LIB,
                  "QKD-KEM plugin: Failed to create key generation context "
@@ -638,16 +689,8 @@ METHOD(key_exchange_t, destroy, void, private_qkd_kem_t *this) {
         this->ctx = NULL;
     }
 
-    /* Must happen before the library context is torn down. */
-    if (this->provider) {
-        OSSL_PROVIDER_unload(this->provider);
-        this->provider = NULL;
-    }
-
-    if (this->libctx) {
-        OSSL_LIB_CTX_free(this->libctx);
-        this->libctx = NULL;
-    }
+    /* qkd_libctx and qkd_provider belong to the plugin, not to this exchange;
+     * they are released once in qkd_kem_deinit(). */
 
     free(this);
 }
@@ -666,6 +709,11 @@ qkd_kem_t *qkd_kem_create(key_exchange_method_t method) {
 
     DBG1(DBG_LIB, "QKD-KEM plugin: kem_name = %s", kem_name);
 
+    if (!qkd_libctx) {
+        DBG1(DBG_LIB, "QKD-KEM plugin: provider context is not initialised");
+        return NULL;
+    }
+
     INIT(this,
          .public =
              {
@@ -681,40 +729,26 @@ qkd_kem_t *qkd_kem_create(key_exchange_method_t method) {
 #endif
                      },
              },
-         .method = method, .libctx = OSSL_LIB_CTX_new(), .provider = NULL,
-         .ctx = NULL, .key = NULL, .role = QKD_KEM_ROLE_UNKNOWN,
+         .method = method, .ctx = NULL, .key = NULL,
+         .role = QKD_KEM_ROLE_UNKNOWN,
          .ciphertext = NULL, .ciphertext_len = 0, .ciphertext_alloc = 0,
          .shared_secret = NULL, .shared_secret_len = 0,
          .shared_secret_alloc = 0);
 
-    // Check if libctx creation succeeded
-    if (!this->libctx) {
-        DBG1(DBG_LIB,
-             "QKD-KEM plugin: Failed to create OpenSSL library context");
-        free(this);
-        return NULL;
-    }
+#ifdef QKD_ENABLE_TIMING_LOG
+    /* Started before the setup below rather than after it, so a record covers
+     * everything this object does. It used to be taken last, which left the
+     * provider load out of the measurement entirely. This matches what
+     * qkd_kex.c does around qkd_open(). */
+    gettimeofday(&this->create_time, NULL);
+#endif
 
-    DBG1(DBG_LIB, "QKD-KEM plugin: before loading qkd_kem_provider");
-    this->provider = load_provider_to_context(this->libctx, "qkdkemprovider");
-    if (!this->provider) {
-        DBG1(DBG_LIB, "QKD-KEM plugin: Failed to load QKD-KEM provider");
-        destroy(this);
-        return NULL;
-    }
-
-    DBG1(DBG_LIB, "QKD-KEM plugin: after loading qkd_kem_provider");
-
-    this->ctx = EVP_PKEY_CTX_new_from_name(this->libctx, kem_name, NULL);
+    this->ctx = EVP_PKEY_CTX_new_from_name(qkd_libctx, kem_name, NULL);
     if (!this->ctx) {
         DBG1(DBG_LIB, "QKD-KEM plugin: Failed to create EVP_PKEY_CTX");
         destroy(this);
         return NULL;
     }
-
-#ifdef QKD_ENABLE_TIMING_LOG
-    gettimeofday(&this->create_time, NULL);
-#endif
 
 #if defined(QKD_SERVER_INITIATED)
     DBG2(DBG_LIB, "QKD-KEM plugin: built in server-initiated QKD mode");
