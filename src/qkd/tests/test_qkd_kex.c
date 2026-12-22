@@ -293,7 +293,8 @@ static void test_a_failed_key_retrieval_fails_the_exchange(void) {
     {
         chunk_t out = chunk_empty;
 
-        ke->get_public_key(ke, &out);
+        ok(ke->get_public_key(ke, &out),
+           "KME failure: the initiator still builds its payload");
         chunk_free(&out);
     }
     from_i = make_id(3);
