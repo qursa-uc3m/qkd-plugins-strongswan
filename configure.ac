@@ -147,11 +147,11 @@ AS_IF([test -n "$strongswan_config_h" && test -f "$strongswan_config_h"],
      AC_MSG_ERROR([strongSwan config.h not found. It is installed as LIBDIR/ipsec/include/config.h when strongSwan is built with --with-dev-headers; pass --with-strongswan-config-h=FILE to point at it.])])
 AC_SUBST([strongswan_config_h])
 
-dnl libstrongswan itself, for the unit tests. It lives in LIBDIR, three levels
-dnl up from LIBDIR/ipsec/include/config.h, so it is derived from the file just
-dnl found rather than assumed to sit on the default linker search path.
+dnl libstrongswan itself, for the unit tests. strongSwan installs it in its
+dnl ipseclibdir, LIBDIR/ipsec by default, two levels up from
+dnl LIBDIR/ipsec/include/config.h, so it is derived from the file just found
+dnl rather than assumed to sit on the default linker search path.
 strongswan_libdir=`dirname "$strongswan_config_h"`
-strongswan_libdir=`dirname "$strongswan_libdir"`
 strongswan_libdir=`dirname "$strongswan_libdir"`
 STRONGSWAN_LIBS="-L$strongswan_libdir -lstrongswan -Wl,-rpath,$strongswan_libdir"
 AC_SUBST([STRONGSWAN_LIBS])
