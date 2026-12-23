@@ -300,6 +300,14 @@ static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
     DBG1(DBG_LIB, "QKD-KEM plugin: received peer public key, size: %zu bytes",
          value.len);
 
+    /*
+     * Drop the results of any earlier exchange before looking at the new key.
+     * Every failure below then leaves nothing behind for get_shared_secret()
+     * or get_public_key() to serve.
+     */
+    clear_ciphertext(this);
+    clear_shared_secret(this);
+
     if (!value.ptr || value.len == 0 || value.len > QKD_KEM_MAX_PAYLOAD) {
         DBG1(DBG_LIB, "QKD-KEM plugin: rejecting public key of %zu bytes",
              value.len);
@@ -373,9 +381,6 @@ static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
         return FALSE;
     }
 
-    clear_ciphertext(this);
-    clear_shared_secret(this);
-
     if (ct_len == 0 || ss_len == 0) {
         DBG1(DBG_LIB, "QKD-KEM plugin: provider reported a zero-length buffer");
         EVP_PKEY_free(alice_key);
@@ -431,6 +436,9 @@ static bool set_ciphertext(private_qkd_kem_t *this, chunk_t value) {
     DBG1(DBG_LIB, "QKD-KEM plugin: performing decapsulation; the provider "
                   "handles QKD key retrieval");
 
+    /* As above: a rejected ciphertext must not leave an older secret behind. */
+    clear_shared_secret(this);
+
     /*
      * The decapsulating side has no expected size yet, so the old
      * "ciphertext_len == 0 then compare against itself" logic accepted any
@@ -483,8 +491,6 @@ static bool set_ciphertext(private_qkd_kem_t *this, chunk_t value) {
 
     DBG1(DBG_LIB, "QKD-KEM plugin: Determined shared secret length: %zu bytes",
          ss_len);
-
-    clear_shared_secret(this);
 
     if (ss_len == 0) {
         DBG1(DBG_LIB, "QKD-KEM plugin: provider reported a zero-length secret");

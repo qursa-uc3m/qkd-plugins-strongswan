@@ -167,6 +167,52 @@ static void test_peer_payload_bounds(void) {
     free(big);
 }
 
+/* Put an object in the state a successful exchange leaves behind. */
+static void fake_completed_exchange(private_qkd_kem_t *obj,
+                                    qkd_kem_role_t role) {
+    memset(obj, 0, sizeof(*obj));
+    obj->method = KE_QKD_MLKEM_L3;
+    obj->role = role;
+    obj->shared_secret = OPENSSL_secure_malloc(32);
+    memset(obj->shared_secret, 0xaa, 32);
+    obj->shared_secret_alloc = 32;
+    obj->shared_secret_len = 32;
+    if (role == QKD_KEM_ROLE_RESPONDER) {
+        obj->ciphertext = OPENSSL_malloc(64);
+        memset(obj->ciphertext, 0xbb, 64);
+        obj->ciphertext_alloc = 64;
+        obj->ciphertext_len = 64;
+    }
+}
+
+/*
+ * A rejected payload used to leave the results of the previous exchange in
+ * place, so the getters went on serving the old secret and ciphertext.
+ */
+static void test_a_rejected_payload_drops_earlier_results(void) {
+    private_qkd_kem_t obj;
+    chunk_t out = chunk_empty;
+
+    fake_completed_exchange(&obj, QKD_KEM_ROLE_RESPONDER);
+    ok(get_shared_secret(&obj, &out), "responder: the first exchange completed");
+    chunk_clear(&out);
+    ok(!set_public_key(&obj, chunk_empty),
+       "responder: an empty key after a completed exchange is refused");
+    ok(!get_shared_secret(&obj, &out),
+       "responder: the previous secret is no longer served");
+    ok(!get_public_key(&obj, &out),
+       "responder: the previous ciphertext is no longer sent");
+    clear_ciphertext(&obj);
+    clear_shared_secret(&obj);
+
+    fake_completed_exchange(&obj, QKD_KEM_ROLE_INITIATOR);
+    ok(!set_public_key(&obj, chunk_empty),
+       "initiator: an empty ciphertext after a completed exchange is refused");
+    ok(!get_shared_secret(&obj, &out),
+       "initiator: the previous secret is no longer served");
+    clear_shared_secret(&obj);
+}
+
 static void test_create_needs_an_initialised_provider(void) {
     ok(qkd_kem_create(KE_NONE) == NULL, "an unsupported method is refused");
     ok(qkd_libctx == NULL, "this test runs with no provider loaded");
@@ -180,6 +226,7 @@ int main(void) {
     test_cleared_state_serves_nothing();
     test_responder_sends_the_ciphertext_it_holds();
     test_peer_payload_bounds();
+    test_a_rejected_payload_drops_earlier_results();
     test_create_needs_an_initialised_provider();
 
     printf("1..%u\n", tests_run);
