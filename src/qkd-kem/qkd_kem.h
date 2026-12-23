@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Copyright (C) 2024 Javier Blanco-Romero @fj-blanco (UC3M, QURSA project)
  */
@@ -5,8 +6,8 @@
 /*
  * qkd_kem.h
  */
-#ifndef QKD_KEX_H_
-#define QKD_KEX_H_
+#ifndef QKD_KEM_H_
+#define QKD_KEM_H_
 
 typedef struct qkd_kem_t qkd_kem_t;
 
@@ -90,4 +91,20 @@ struct qkd_kem_t {
 
 qkd_kem_t *qkd_kem_create(key_exchange_method_t method);
 
-#endif /** QKD_KEX_H_ @}*/
+/**
+ * Create the OpenSSL library context and load the QKD-KEM provider.
+ *
+ * Called once while the plugin loads. Every key exchange then shares them
+ * instead of loading the provider module again for itself.
+ *
+ * @return  TRUE on success, FALSE if the provider could not be loaded
+ */
+bool qkd_kem_init(void);
+
+/**
+ * Release what qkd_kem_init() set up. Called once when the plugin is unloaded,
+ * after every key exchange object has been destroyed.
+ */
+void qkd_kem_deinit(void);
+
+#endif /** QKD_KEM_H_ @}*/

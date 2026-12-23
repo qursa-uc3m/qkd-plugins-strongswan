@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Copyright (C) 2024-2025 Javier Blanco-Romero @fj-blanco (UC3M, QURSA project)
  * Copyright (C) 2024-2025 Pedro Otero-García @pedrotega (UVigo, QURSA project)
@@ -8,7 +9,10 @@
  * QKD ETSI API
  */
 #include "qkd_etsi_adapter.h"
+#include <errno.h>
 #include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <openssl/bio.h>
 #include <openssl/buffer.h>
 #include <openssl/evp.h>
@@ -25,6 +29,14 @@
 #elif defined(ETSI_014_API)
 #include <qkd-etsi-api-c-wrapper/etsi014/api.h>
 #endif
+
+/*
+ * Our local key ID size is passed straight to wrapper calls that size their
+ * buffers with QKD_KSID_SIZE. Keep the two definitions welded together so a
+ * change on either side is a build error rather than a stack overflow.
+ */
+_Static_assert(QKD_KEY_ID_SIZE == QKD_KSID_SIZE,
+               "QKD_KEY_ID_SIZE must match the wrapper's QKD_KSID_SIZE");
 
 struct qkd_handle_t {
     bool is_open;
@@ -49,11 +61,45 @@ struct qkd_handle_t {
 #define ENV_QKD_SOURCE_URI "QKD_SOURCE_URI"
 #define ENV_QKD_DEST_URI "QKD_DEST_URI"
 
+#ifdef ETSI_004_API
+#define ENV_KEY_CHUNK_SIZE "QKD_KEY_CHUNK_SIZE"
+#define ENV_TIMEOUT "QKD_TIMEOUT"
+#define ENV_MAX_BPS "QKD_MAX_BPS"
+#define ENV_MIN_BPS "QKD_MIN_BPS"
+#endif
+
 #ifdef ETSI_014_API
 #define ENV_MASTER_KME "QKD_MASTER_KME_HOSTNAME"
 #define ENV_SLAVE_KME "QKD_SLAVE_KME_HOSTNAME"
 #define ENV_MASTER_SAE "QKD_MASTER_SAE"
 #define ENV_SLAVE_SAE "QKD_SLAVE_SAE"
+#endif
+
+#ifdef ETSI_004_API
+/**
+ * Read a positive 32-bit value from the environment.
+ *
+ * atoi() cannot report failure: it returns 0 for "auto" or "" and silently
+ * wraps negatives into huge unsigned values when assigned to the uint32_t QoS
+ * fields. Anything unparseable falls back to the documented default instead.
+ */
+static uint32_t env_u32(const char *name, uint32_t fallback) {
+    const char *raw = getenv(name);
+    unsigned long parsed;
+    char *end;
+
+    if (!raw || *raw == '\0') {
+        return fallback;
+    }
+    errno = 0;
+    parsed = strtoul(raw, &end, 10);
+    if (errno != 0 || *end != '\0' || parsed == 0 || parsed > UINT32_MAX) {
+        DBG1(DBG_LIB, "QKD_plugin: ignoring invalid %s=\"%s\", using %u", name,
+             raw, fallback);
+        return fallback;
+    }
+    return (uint32_t)parsed;
+}
 #endif
 
 static char *duplicate_string(const char *value) {
@@ -65,13 +111,31 @@ static char *duplicate_string(const char *value) {
     return copy;
 }
 
-void qkd_print_key_id(const char *prefix, chunk_t key_id) {
-    char hex[256] = "";
+/**
+ * Log a key ID.
+ *
+ * DBG3, not DBG1: under ETSI 014 the key ID is the credential that pulls the
+ * key material out of the KME through GET_KEY_WITH_IDS. charon logs at level 1
+ * by default, normally to syslog, so at DBG1 anyone who can read the log and
+ * reach the KME as the right SAE could ask for the same key.
+ *
+ * The buffer holds exactly one key ID. chunk_to_hex() writes 2 * len + 1 bytes
+ * and enforces no bound of its own, so a chunk of any other size is refused
+ * instead of being written past the end of hex[].
+ */
+static void qkd_print_key_id(const char *prefix, chunk_t key_id) {
+    char hex[2 * QKD_KEY_ID_SIZE + 1] = "";
+
+    if (key_id.len != QKD_KEY_ID_SIZE) {
+        DBG1(DBG_LIB, "QKD_plugin: %s key ID has unexpected length %zu", prefix,
+             key_id.len);
+        return;
+    }
     chunk_to_hex(key_id, hex, FALSE);
-    DBG1(DBG_LIB, "QKD_plugin: %s key ID: %s", prefix, hex);
+    DBG3(DBG_LIB, "QKD_plugin: %s key ID: %s", prefix, hex);
 }
 
-void qkd_print_key(const char *prefix, chunk_t key) {
+static void qkd_print_key(const char *prefix, chunk_t key) {
     DBG1(DBG_LIB, "QKD_plugin: %s key: %zu bytes", prefix, key.len);
 }
 
@@ -91,6 +155,13 @@ static int encode_UUID(const char *uuid_str, unsigned char bin[16]) {
 
 static void decode_UUID(const unsigned char bin[16], char uuid_str[37]) {
     uuid_unparse(bin, uuid_str);
+}
+
+static void clear_free(void *buffer, size_t size) {
+    if (!buffer)
+        return;
+    OPENSSL_cleanse(buffer, size);
+    free(buffer);
 }
 
 static unsigned char *base64_decode(const char *in, size_t *outlen) {
@@ -122,19 +193,14 @@ static unsigned char *base64_decode(const char *in, size_t *outlen) {
     BIO_free_all(bmem);
 
     if (decoded_length <= 0) {
-        free(out);
+        /* BIO_read may have written part of the key before failing. */
+        clear_free(out, inlen);
         return NULL;
     }
     *outlen = (size_t)decoded_length;
     return out;
 }
 
-static void clear_free(void *buffer, size_t size) {
-    if (!buffer)
-        return;
-    OPENSSL_cleanse(buffer, size);
-    free(buffer);
-}
 #endif /* ETSI_014_API */
 
 bool qkd_open(qkd_handle_t *handle) {
@@ -189,12 +255,14 @@ bool qkd_open(qkd_handle_t *handle) {
         return FALSE;
     }
 
-    DBG1(DBG_LIB, "QKD_plugin: ETSI 014 configuration:");
-    DBG1(DBG_LIB, "  Backend: %s", backend_name);
-    DBG1(DBG_LIB, "  Master KME: %s", (*handle)->master_kme);
-    DBG1(DBG_LIB, "  Slave KME: %s", (*handle)->slave_kme);
-    DBG1(DBG_LIB, "  Master SAE: %s", (*handle)->master_sae);
-    DBG1(DBG_LIB, "  Slave SAE: %s", (*handle)->slave_sae);
+    /* KME hostnames and SAE IDs identify who may draw keys; keep them out of
+     * the default log level along with the key IDs. */
+    DBG2(DBG_LIB, "QKD_plugin: ETSI 014 configuration:");
+    DBG2(DBG_LIB, "  Backend: %s", backend_name);
+    DBG2(DBG_LIB, "  Master KME: %s", (*handle)->master_kme);
+    DBG2(DBG_LIB, "  Slave KME: %s", (*handle)->slave_kme);
+    DBG2(DBG_LIB, "  Master SAE: %s", (*handle)->master_sae);
+    DBG2(DBG_LIB, "  Slave SAE: %s", (*handle)->slave_sae);
 
 #elif defined(ETSI_004_API)
     // ETSI 004 requires URI configuration
@@ -218,32 +286,46 @@ bool qkd_open(qkd_handle_t *handle) {
         return FALSE;
     }
 
-    DBG1(DBG_LIB, "QKD_plugin: ETSI 004 configuration:");
-    DBG1(DBG_LIB, "  Backend: %s", backend_name);
-    DBG1(DBG_LIB, "  Source URI: %s", (*handle)->source_uri);
-    DBG1(DBG_LIB, "  Destination URI: %s", (*handle)->dest_uri);
+    DBG2(DBG_LIB, "QKD_plugin: ETSI 004 configuration:");
+    DBG2(DBG_LIB, "  Backend: %s", backend_name);
+    DBG2(DBG_LIB, "  Source URI: %s", (*handle)->source_uri);
+    DBG2(DBG_LIB, "  Destination URI: %s", (*handle)->dest_uri);
 
     // Configure QoS parameters
-    const char *key_chunk_size_env = getenv("QKD_KEY_CHUNK_SIZE");
-    const char *timeout_env = getenv("QKD_TIMEOUT");
-    const char *max_bps_env = getenv("QKD_MAX_BPS");
-    const char *min_bps_env = getenv("QKD_MIN_BPS");
-
-    (*handle)->qos.Key_chunk_size =
-        key_chunk_size_env ? atoi(key_chunk_size_env) : QKD_KEY_SIZE;
-    (*handle)->qos.Timeout = timeout_env ? atoi(timeout_env) : 60000;
+    (*handle)->qos.Key_chunk_size = env_u32(ENV_KEY_CHUNK_SIZE, QKD_KEY_SIZE);
+    if ((*handle)->qos.Key_chunk_size != QKD_KEY_SIZE) {
+        /*
+         * GET_KEY takes no buffer length, so the QoS chunk size is the only
+         * thing telling a backend how much to write into our fixed-size
+         * buffer. Announcing anything else would be a stack overflow waiting
+         * for a backend that honours it.
+         */
+        DBG1(DBG_LIB,
+             "QKD_plugin: %s=%u is not supported, this plugin only handles "
+             "%u-byte keys; forcing %u",
+             ENV_KEY_CHUNK_SIZE, (*handle)->qos.Key_chunk_size,
+             (unsigned)QKD_KEY_SIZE, (unsigned)QKD_KEY_SIZE);
+        (*handle)->qos.Key_chunk_size = QKD_KEY_SIZE;
+    }
+    (*handle)->qos.Timeout = env_u32(ENV_TIMEOUT, 60000);
     (*handle)->qos.Priority = 0;
-    (*handle)->qos.Max_bps = max_bps_env ? atoi(max_bps_env) : 40000;
-    (*handle)->qos.Min_bps = min_bps_env ? atoi(min_bps_env) : 5000;
+    (*handle)->qos.Max_bps = env_u32(ENV_MAX_BPS, 40000);
+    (*handle)->qos.Min_bps = env_u32(ENV_MIN_BPS, 5000);
+    if ((*handle)->qos.Min_bps > (*handle)->qos.Max_bps) {
+        DBG1(DBG_LIB, "QKD_plugin: %s exceeds %s, clamping", ENV_MIN_BPS,
+             ENV_MAX_BPS);
+        (*handle)->qos.Min_bps = (*handle)->qos.Max_bps;
+    }
     (*handle)->qos.Jitter = 10;
     (*handle)->qos.TTL = 3600;
-    strcpy((*handle)->qos.Metadata_mimetype, "application/json");
+    snprintf((*handle)->qos.Metadata_mimetype,
+             sizeof((*handle)->qos.Metadata_mimetype), "application/json");
 
-    DBG1(DBG_LIB, "QKD_plugin: QoS configuration:");
-    DBG1(DBG_LIB, "  Key chunk size: %u", (*handle)->qos.Key_chunk_size);
-    DBG1(DBG_LIB, "  Timeout: %u ms", (*handle)->qos.Timeout);
-    DBG1(DBG_LIB, "  Max BPS: %u", (*handle)->qos.Max_bps);
-    DBG1(DBG_LIB, "  Min BPS: %u", (*handle)->qos.Min_bps);
+    DBG2(DBG_LIB, "QKD_plugin: QoS configuration:");
+    DBG2(DBG_LIB, "  Key chunk size: %u", (*handle)->qos.Key_chunk_size);
+    DBG2(DBG_LIB, "  Timeout: %u ms", (*handle)->qos.Timeout);
+    DBG2(DBG_LIB, "  Max BPS: %u", (*handle)->qos.Max_bps);
+    DBG2(DBG_LIB, "  Min BPS: %u", (*handle)->qos.Min_bps);
 #endif
 
     return TRUE;
@@ -258,7 +340,7 @@ bool qkd_close(qkd_handle_t handle) {
     }
 
 #ifdef ETSI_004_API
-    if (handle->is_connected) {
+    if (handle->is_connected && handle->key_id.ptr) {
         uint32_t status;
         uint32_t result = CLOSE(handle->key_id.ptr, &status);
 
@@ -388,13 +470,16 @@ bool qkd_get_key_id(qkd_handle_t handle, chunk_t *key_id) {
             return FALSE;
         }
 
-        handle->is_connected = TRUE;
-
         chunk_clear(&handle->key_id);
         handle->key_id = chunk_alloc(QKD_KEY_ID_SIZE);
-        if (!handle->key_id.ptr)
+        if (!handle->key_id.ptr) {
+            /* Release the stream we just reserved instead of leaking it. */
+            uint32_t close_status;
+            CLOSE(key_stream_id, &close_status);
             return FALSE;
+        }
         memcpy(handle->key_id.ptr, key_stream_id, QKD_KEY_ID_SIZE);
+        handle->is_connected = TRUE;
 
         *key_id = chunk_clone(handle->key_id);
         if (!key_id->ptr)
@@ -481,6 +566,9 @@ bool qkd_get_key_id(qkd_handle_t handle, chunk_t *key_id) {
     qkd_print_key_id("Generated", handle->key_id);
 
     *key_id = chunk_clone(handle->key_id);
+    if (!key_id->ptr) {
+        goto cleanup_get_key_id;
+    }
 
     success = TRUE;
 
@@ -522,6 +610,10 @@ bool qkd_get_key(qkd_handle_t handle) {
 
     unsigned char metadata_buffer[QKD_METADATA_MAX_SIZE];
     struct qkd_metadata_s metadata;
+
+    /* Zero first: only two members are set below, and the wrapper receives the
+     * whole struct. The 014 paths already do this for request/container. */
+    memset(&metadata, 0, sizeof(metadata));
     metadata.Metadata_size = QKD_METADATA_MAX_SIZE;
     metadata.Metadata_buffer = metadata_buffer;
 
@@ -539,6 +631,10 @@ bool qkd_get_key(qkd_handle_t handle) {
 
     chunk_clear(&handle->key);
     handle->key = chunk_alloc(QKD_KEY_SIZE);
+    if (!handle->key.ptr) {
+        OPENSSL_cleanse(key_buffer, sizeof(key_buffer));
+        return FALSE;
+    }
     memcpy(handle->key.ptr, key_buffer, QKD_KEY_SIZE);
     OPENSSL_cleanse(key_buffer, sizeof(key_buffer));
 
@@ -563,8 +659,6 @@ bool qkd_get_key(qkd_handle_t handle) {
 
     char uuid_str[37]; // 36 chars + null terminator
     decode_UUID(handle->key_id.ptr, uuid_str);
-
-    DBG1(DBG_LIB, "QKD_plugin: Converted key ID for API: %s", uuid_str);
 
     key_ids.key_IDs[0].key_ID = duplicate_string(uuid_str);
     if (!key_ids.key_IDs[0].key_ID) {

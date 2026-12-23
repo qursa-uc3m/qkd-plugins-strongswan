@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Copyright (C) 2024 Javier Blanco-Romero @fj-blanco (UC3M, QURSA project)
  */
@@ -13,13 +14,10 @@
 
 typedef struct qkd_kex_t qkd_kex_t;
 
-#ifndef KE_QKD
-#define KE_QKD 65535
-#endif
+/* KE_QKD comes from qkd_plugin.h, which is included above. */
 
 struct qkd_kex_t {
     key_exchange_t ke;
-    chunk_t shared_secret;
 };
 
 qkd_kex_t *qkd_kex_create(key_exchange_method_t method);

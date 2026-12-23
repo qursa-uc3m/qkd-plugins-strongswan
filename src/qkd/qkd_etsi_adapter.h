@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Copyright (C) 2024-2025 Javier Blanco-Romero @fj-blanco (UC3M, QURSA project)
  * Copyright (C) 2024-2025 Pedro Otero-García @pedrotega (UVigo, QURSA project)
@@ -19,25 +20,13 @@
 #define QKD_KEY_SIZE 32
 #define QKD_KEY_ID_SIZE 16
 
-/**
- * Metadata structure for ETSI 004 API
- * Required for QoS settings and GET_KEY operation
+/*
+ * No QoS or metadata types are declared here on purpose: the ETSI 004 paths
+ * pass the wrapper's own struct qkd_qos_s and struct qkd_metadata_s. This
+ * header used to carry a qkd_qos_t and a qkd_metadata_t with different members
+ * that nothing defined or used, which read as if they were what OPEN_CONNECT
+ * and GET_KEY receive.
  */
-#ifdef ETSI_004_API
-typedef struct {
-    uint32_t key_size; /* Size of the key in bytes */
-    uint32_t timeout;  /* Timeout in milliseconds */
-    uint32_t priority; /* Priority level (0 = normal) */
-    void *reserved;    /* Reserved for future use */
-} qkd_qos_t;
-
-typedef struct {
-    uint32_t auth_level; /* Authentication level */
-    uint32_t conf_level; /* Confidentiality level */
-    uint32_t integrity;  /* Integrity level */
-    void *reserved;      /* Reserved for future use */
-} qkd_metadata_t;
-#endif
 
 /**
  * Forward declaration of handle struct
@@ -114,19 +103,5 @@ bool qkd_get_stored_key_id(qkd_handle_t handle, chunk_t *key_id);
  * @return              TRUE if successful, FALSE otherwise
  */
 bool qkd_get_shared_secret(qkd_handle_t handle, chunk_t *key);
-
-#ifdef ETSI_004_API
-/**
- * Helper function to establish ETSI 004 connection
- * Internal function used by get_key_id and set_key_id
- *
- * @param handle        QKD handle
- * @param is_initiator  TRUE if this is the initiator (Alice)
- * @param key_id        Key ID to use (NULL for initiator to generate new one)
- * @return              TRUE if successful, FALSE otherwise
- */
-bool qkd_establish_connection(qkd_handle_t handle, bool is_initiator,
-                              unsigned char *key_id);
-#endif
 
 #endif /* QKD_ETSI_ADAPTER_H_ */

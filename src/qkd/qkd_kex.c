@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Copyright (C) 2024-2025 Javier Blanco-Romero @fj-blanco (UC3M, QURSA project)
  */
@@ -11,33 +12,80 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/time.h>
-#include <time.h>
 #include <unistd.h>
 #include <utils/debug.h>
 
+#ifdef QKD_ENABLE_TIMING_LOG
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <time.h>
+#endif
+
 typedef struct private_qkd_kex_t private_qkd_kex_t;
+
+/**
+ * IKE role of this key exchange object.
+ *
+ * strongSwan does not tell a key_exchange_t which side it is on, but the call
+ * order is fixed by the IKEv2 exchange: the initiator builds its KE payload
+ * first (get_public_key), the responder processes the peer's payload first
+ * (set_public_key). Latching the role on the first call is therefore reliable,
+ * and unlike the previous length-based logic it cannot be flipped by a peer
+ * that sends an unexpected payload size.
+ */
+typedef enum {
+    QKD_ROLE_UNKNOWN = 0,
+    QKD_ROLE_INITIATOR,
+    QKD_ROLE_RESPONDER,
+} qkd_role_t;
 
 struct private_qkd_kex_t {
     qkd_kex_t public;
     key_exchange_method_t method;
     qkd_handle_t handle;
-    struct timeval create_time;
+    qkd_role_t role;
     bool key_retrieved;
+#ifdef QKD_ENABLE_TIMING_LOG
+    struct timeval create_time;
+#endif
 };
 
-#define QKD_TIMING_LOG "/tmp/plugin_timing.csv"
+#ifdef QKD_ENABLE_TIMING_LOG
 
+#ifndef QKD_TIMING_LOG
+#define QKD_TIMING_LOG "/var/log/strongswan-qkd-timing.csv"
+#endif
+
+/**
+ * Append one timing record.
+ *
+ * Opened with O_NOFOLLOW so a pre-planted symlink cannot redirect charon's
+ * root-owned writes to an arbitrary file, and O_CLOEXEC so the descriptor does
+ * not leak into child processes. Compiled out unless the build explicitly asks
+ * for it (--enable-timing-log): this is benchmarking instrumentation, not
+ * something an installed plugin should do by default.
+ */
 static void log_time(private_qkd_kex_t *this) {
     struct timeval destroy_time;
+    int fd;
     FILE *fp;
 
     gettimeofday(&destroy_time, NULL);
 
-    fp = fopen(QKD_TIMING_LOG, "a");
-    if (fp == NULL) {
-        DBG1(DBG_LIB, "QKD_plugin: Could not open timing log file: %s",
+    fd = open(QKD_TIMING_LOG,
+              O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+              S_IRUSR | S_IWUSR);
+    if (fd < 0) {
+        DBG1(DBG_LIB, "QKD_plugin: could not open timing log file: %s",
              QKD_TIMING_LOG);
+        return;
+    }
+
+    fp = fdopen(fd, "a");
+    if (!fp) {
+        close(fd);
         return;
     }
 
@@ -46,271 +94,254 @@ static void log_time(private_qkd_kex_t *this) {
             (long)destroy_time.tv_sec, (long)destroy_time.tv_usec);
 
     fclose(fp);
-
-    DBG1(DBG_LIB, "QKD_plugin: Logged timing event for method %d",
-         this->method);
 }
 
-// Helper to determine if we're in ETSI 004 mode
-static bool is_etsi_004_mode(void) {
-    const char *api_version = getenv("ETSI_API_VERSION");
-    return (api_version && strcmp(api_version, "004") == 0);
+#else /* !QKD_ENABLE_TIMING_LOG */
+
+static inline void log_time(private_qkd_kex_t *this) { (void)this; }
+
+#endif /* QKD_ENABLE_TIMING_LOG */
+
+/**
+ * Fetch the QKD key into the handle unless we already hold it.
+ */
+static bool ensure_key(private_qkd_kex_t *this) {
+    if (this->key_retrieved) {
+        return TRUE;
+    }
+    if (!qkd_get_key(this->handle)) {
+        DBG1(DBG_LIB, "QKD_plugin: failed to fetch key from QKD system");
+        return FALSE;
+    }
+    this->key_retrieved = TRUE;
+    return TRUE;
 }
 
-METHOD(key_exchange_t, get_public_key, bool, private_qkd_kex_t *this,
-       chunk_t *value) {
-    DBG1(DBG_LIB, "QKD_plugin: get_public_key()");
-    if (!this || !value) {
+/**
+ * Generate a key ID (or return the one already generated) and hand out a copy.
+ *
+ * Returning the stored ID on repeated calls is what makes the exchange survive
+ * an IKE retry: strongSwan reuses the same key_exchange_t after a COOKIE or an
+ * INVALID_KE_PAYLOAD notify and calls get_public_key() a second time.
+ */
+static bool emit_key_id(private_qkd_kex_t *this, chunk_t *value) {
+    chunk_t key_id;
+
+    if (qkd_is_key_id_null(this->handle)) {
+        if (!qkd_get_key_id(this->handle, &key_id)) {
+            DBG1(DBG_LIB, "QKD_plugin: failed to obtain key ID");
+            return FALSE;
+        }
+#ifdef ETSI_014_API
+        /* ETSI 014 GET_KEY returns the key together with its ID. */
+        this->key_retrieved = TRUE;
+#endif
+        *value = key_id;
+        return TRUE;
+    }
+
+    if (!qkd_get_stored_key_id(this->handle, &key_id)) {
+        DBG1(DBG_LIB, "QKD_plugin: failed to read back stored key ID");
+        return FALSE;
+    }
+    DBG1(DBG_LIB, "QKD_plugin: resending stored key ID (IKE retry)");
+    *value = key_id;
+    return TRUE;
+}
+
+/**
+ * Accept a key ID from the peer and retrieve the matching key.
+ */
+static bool accept_key_id(private_qkd_kex_t *this, chunk_t value) {
+    if (value.len != QKD_KEY_ID_SIZE) {
+        DBG1(DBG_LIB, "QKD_plugin: invalid key ID length received: %zu",
+             value.len);
         return FALSE;
     }
 
-#ifdef ETSI_004_API
-    // ETSI 004: Initiator calls get_public_key first and generates key_id
-    if (qkd_is_key_id_null(this->handle)) {
-        DBG1(DBG_LIB, "QKD_plugin: ETSI 004 - generating key ID (initiator)");
-        chunk_t key_id;
-        if (!qkd_get_key_id(this->handle, &key_id)) {
-            DBG1(DBG_LIB, "QKD_plugin: failed to generate key ID");
+    if (!qkd_is_key_id_null(this->handle)) {
+        /* Repeated call: the peer must not change the ID mid-exchange. */
+        chunk_t stored;
+        bool same;
+
+        if (!qkd_get_stored_key_id(this->handle, &stored)) {
             return FALSE;
         }
-        *value = chunk_clone(key_id);
-        chunk_clear(&key_id);
-        return TRUE;
-    } else {
-        DBG1(DBG_LIB, "QKD_plugin: ETSI 004 - returning stored key ID");
-        chunk_t stored_key_id;
-        if (!qkd_get_stored_key_id(this->handle, &stored_key_id)) {
-            DBG1(DBG_LIB, "QKD_plugin: failed to get stored key ID");
+        same = chunk_equals_const(stored, value);
+        chunk_clear(&stored);
+        if (!same) {
+            DBG1(DBG_LIB, "QKD_plugin: peer changed the key ID mid-exchange");
             return FALSE;
         }
-        *value = chunk_clone(stored_key_id);
-        chunk_clear(&stored_key_id);
+        return ensure_key(this);
+    }
+
+    if (!qkd_set_key_id(this->handle, value)) {
+        DBG1(DBG_LIB, "QKD_plugin: failed to store key ID");
+        return FALSE;
+    }
+    return ensure_key(this);
+}
+
+#ifndef QKD_SERVER_INITIATED
+/**
+ * Check that what the peer sent back matches the key ID we sent it.
+ *
+ * The responder either echoes our key ID (ETSI 004) or sends nothing
+ * (ETSI 014). Anything else means this is not the exchange we started, so
+ * refuse instead of deriving a secret anyway.
+ */
+static bool verify_echo(private_qkd_kex_t *this, chunk_t value) {
+    chunk_t stored;
+    bool same;
+
+    if (value.len == 0) {
         return TRUE;
     }
-#endif
+    if (value.len != QKD_KEY_ID_SIZE) {
+        DBG1(DBG_LIB, "QKD_plugin: unexpected response length: %zu", value.len);
+        return FALSE;
+    }
+    if (!qkd_get_stored_key_id(this->handle, &stored)) {
+        return FALSE;
+    }
+    same = chunk_equals_const(stored, value);
+    chunk_clear(&stored);
+    if (!same) {
+        DBG1(DBG_LIB, "QKD_plugin: responder echoed a different key ID than "
+                      "the one we sent");
+        return FALSE;
+    }
+    return TRUE;
+}
+#endif /* !QKD_SERVER_INITIATED */
 
-#ifdef QKD_CLIENT_INITIATED
-    // Client-initiated logic: IKE initiator (Alice) generates key_id
-    if (qkd_is_key_id_null(this->handle)) {
-        DBG1(DBG_LIB, "QKD_plugin: IKE initiator generating key ID");
-        chunk_t key_id;
-        if (!qkd_get_key_id(this->handle, &key_id)) {
-            DBG1(DBG_LIB, "QKD_plugin: failed to get key ID");
-            return FALSE;
-        }
-        *value = chunk_clone(key_id);
-        chunk_clear(&key_id);
-        return TRUE;
-    } else {
-        DBG1(DBG_LIB, "QKD_plugin: IKE responder sending empty response");
+METHOD(key_exchange_t, get_public_key, bool, private_qkd_kex_t *this,
+       chunk_t *value) {
+    if (!this || !this->handle || !value) {
+        return FALSE;
+    }
+
+    if (this->role == QKD_ROLE_UNKNOWN) {
+        this->role = QKD_ROLE_INITIATOR;
+        DBG2(DBG_LIB, "QKD_plugin: acting as IKE initiator");
+    }
+
+#ifdef QKD_SERVER_INITIATED
+    /* The responder picks the key; the initiator sends an empty payload. */
+    if (this->role == QKD_ROLE_INITIATOR) {
         *value = chunk_empty;
         return TRUE;
     }
-
-#elif defined(QKD_SERVER_INITIATED)
-    // Server-initiated logic
-    if (qkd_is_key_id_null(this->handle)) {
-        // No key_id yet - send empty
-        DBG1(DBG_LIB, "QKD_plugin: Sending empty (server-initiated mode)");
-        *value = chunk_empty;
-        return TRUE;
-    } else {
-        // We have a key_id in handle - send it (Bob's role)
-        DBG1(DBG_LIB, "QKD_plugin: IKE responder sending generated key ID "
-                      "(server-initiated mode)");
-
-        chunk_t stored_key_id;
-        if (!qkd_get_stored_key_id(this->handle, &stored_key_id)) {
-            DBG1(DBG_LIB, "QKD_plugin: failed to get stored key ID");
-            return FALSE;
-        }
-        *value = chunk_clone(stored_key_id);
-        chunk_clear(&stored_key_id);
-        return TRUE;
+    return emit_key_id(this, value);
+#elif defined(ETSI_004_API)
+    /* ETSI 004: both sides send the key stream ID, the responder echoes it. */
+    return emit_key_id(this, value);
+#else
+    /* Client-initiated ETSI 014: the initiator picks the key. */
+    if (this->role == QKD_ROLE_INITIATOR) {
+        return emit_key_id(this, value);
     }
+    *value = chunk_empty;
+    return TRUE;
 #endif
 }
 
 METHOD(key_exchange_t, set_public_key, bool, private_qkd_kex_t *this,
        chunk_t value) {
-    DBG1(DBG_LIB, "QKD_plugin: set_public_key()");
-    if (!this) {
+    if (!this || !this->handle) {
         return FALSE;
     }
 
-#ifdef ETSI_004_API
-    // ETSI 004:
-    if (qkd_is_key_id_null(this->handle)) {
-        // We don't have a key_id yet, so we're the responder
-        // Receive initiator's key_id and use it
-        DBG1(DBG_LIB, "QKD_plugin: ETSI 004 - responder receiving key ID");
-        if (value.len != QKD_KEY_ID_SIZE) {
-            DBG1(DBG_LIB, "QKD_plugin: invalid key ID received");
-            return FALSE;
-        }
+    if (this->role == QKD_ROLE_UNKNOWN) {
+        this->role = QKD_ROLE_RESPONDER;
+        DBG2(DBG_LIB, "QKD_plugin: acting as IKE responder");
+    }
 
-        if (!qkd_set_key_id(this->handle, value)) {
-            DBG1(DBG_LIB, "QKD_plugin: failed to store key ID");
-            return FALSE;
-        }
-
-        if (!qkd_get_key(this->handle)) {
-            DBG1(DBG_LIB, "QKD_plugin: failed to fetch key using key ID");
-            return FALSE;
-        }
-
-        this->key_retrieved = true;
-        DBG1(DBG_LIB,
-             "QKD_plugin: ETSI 004 - responder successfully fetched key "
-             "using initiator's key ID");
-        return TRUE;
-    } else {
-        // We already have a key_id, so we're the initiator
-        // Receive responder's key_id but use our own for key retrieval
-        DBG1(DBG_LIB,
-             "QKD_plugin: ETSI 004 - initiator receiving responder key ID");
-
-        // For ETSI 004, initiator needs to retrieve key using own key_id
-        if (!this->key_retrieved) {
-            if (!qkd_get_key(this->handle)) {
-                DBG1(DBG_LIB,
-                     "QKD_plugin: failed to fetch key using stored key ID");
-                return FALSE;
-            }
-            this->key_retrieved = true;
+#ifdef QKD_SERVER_INITIATED
+    if (this->role == QKD_ROLE_RESPONDER) {
+        /* Initiator sent an empty payload; we generate the ID in build_r. */
+        if (value.len != 0) {
             DBG1(DBG_LIB,
-                 "QKD_plugin: ETSI 004 - initiator successfully fetched key");
+                 "QKD_plugin: expected an empty payload from the initiator, "
+                 "got %zu bytes",
+                 value.len);
+            return FALSE;
         }
         return TRUE;
     }
-#endif
-
-#ifdef QKD_CLIENT_INITIATED
-    // Client-initiated: IKE responder (Bob) receives key_id from IKE initiator
-    // (Alice)
-    if (qkd_is_key_id_null(this->handle)) {
-        DBG1(DBG_LIB, "QKD_plugin: IKE responder receiving key ID");
-        if (value.len != QKD_KEY_ID_SIZE) {
-            DBG1(DBG_LIB, "QKD_plugin: invalid key ID received");
-            return FALSE;
-        }
-
-        if (!qkd_set_key_id(this->handle, value)) {
-            DBG1(DBG_LIB, "QKD_plugin: failed to store key ID");
-            return FALSE;
-        }
-
-        if (!qkd_get_key(this->handle)) {
-            DBG1(DBG_LIB, "QKD_plugin: failed to fetch key using key ID");
-            return FALSE;
-        }
-
-        DBG1(DBG_LIB, "QKD_plugin: IKE responder successfully fetched key "
-                      "using initiator's key ID");
-        return TRUE;
-    } else {
-        // IKE initiator receives empty response from responder
-        DBG1(DBG_LIB, "QKD_plugin: IKE initiator receiving empty response");
-        return TRUE;
+    return accept_key_id(this, value);
+#else
+    if (this->role == QKD_ROLE_RESPONDER) {
+        return accept_key_id(this, value);
     }
-
-#elif defined(QKD_SERVER_INITIATED)
-    // Server-initiated: Use received value to determine role
-    if (value.len == 0) {
-        // Received empty chunk - we're the IKE responder (Bob), generate key_id
-        DBG1(DBG_LIB, "QKD_plugin: IKE responder receiving empty request - "
-                      "generating key ID");
-
-        // Generate key_id and store it in handle
-        chunk_t key_id;
-        if (!qkd_get_key_id(this->handle, &key_id)) {
-            DBG1(DBG_LIB, "QKD_plugin: failed to generate key ID");
-            return FALSE;
-        }
-        chunk_clear(&key_id); // key_id is now stored in handle->key_id
-        return TRUE;
-
-    } else if (value.len == QKD_KEY_ID_SIZE) {
-        // Received a key_id - we're the IKE initiator (Alice)
-        DBG1(DBG_LIB,
-             "QKD_plugin: IKE initiator receiving key ID from responder");
-
-        if (!qkd_set_key_id(this->handle, value)) {
-            DBG1(DBG_LIB, "QKD_plugin: failed to store key ID");
-            return FALSE;
-        }
-
-        if (!qkd_get_key(this->handle)) {
-            DBG1(DBG_LIB, "QKD_plugin: failed to fetch key using key ID");
-            return FALSE;
-        }
-
-        DBG1(DBG_LIB, "QKD_plugin: IKE initiator successfully fetched key "
-                      "using responder's key ID");
-        return TRUE;
-    } else {
-        DBG1(DBG_LIB, "QKD_plugin: invalid key ID size received: %zu",
-             value.len);
+    /* Initiator: validate the response, then make sure we hold the key. */
+    if (!verify_echo(this, value)) {
         return FALSE;
     }
+    return ensure_key(this);
 #endif
 }
 
 METHOD(key_exchange_t, get_shared_secret, bool, private_qkd_kex_t *this,
        chunk_t *secret) {
-    DBG1(DBG_LIB, "QKD_plugin: get_shared_secret()");
+    chunk_t key;
 
     if (!this || !this->handle || !secret) {
         DBG1(DBG_LIB, "QKD_plugin: invalid parameters for get_shared_secret");
         return FALSE;
     }
 
-    // For ETSI 004, ensure we've retrieved our key first
-    if (is_etsi_004_mode() && !this->key_retrieved) {
-        DBG1(DBG_LIB,
-             "QKD_plugin: ETSI 004 - retrieving key before sharing secret");
-        if (!qkd_get_key(this->handle)) {
-            DBG1(DBG_LIB, "QKD_plugin: ETSI 004 - failed to retrieve key");
-            return FALSE;
-        }
-        this->key_retrieved = true;
+    if (!this->key_retrieved) {
+        DBG1(DBG_LIB, "QKD_plugin: no QKD key retrieved for this exchange");
+        return FALSE;
     }
 
-    if (!qkd_get_shared_secret(this->handle, secret)) {
+    if (!qkd_get_shared_secret(this->handle, &key)) {
         DBG1(DBG_LIB, "QKD_plugin: failed to get shared secret");
         return FALSE;
     }
 
-    chunk_clear(&this->public.shared_secret);
-    this->public.shared_secret = chunk_clone(*secret);
+    if (key.len != QKD_KEY_SIZE) {
+        DBG1(DBG_LIB, "QKD_plugin: unexpected shared secret length: %zu",
+             key.len);
+        chunk_clear(&key);
+        return FALSE;
+    }
 
-    DBG1(DBG_LIB, "QKD_plugin: successfully returned shared secret");
-
+    *secret = key;
     return TRUE;
 }
 
 METHOD(key_exchange_t, destroy, void, private_qkd_kex_t *this) {
-    DBG1(DBG_LIB, "QKD_plugin: destroy()");
-    if (this) {
-        chunk_clear(&this->public.shared_secret);
-        if (this->handle) {
-            qkd_close(this->handle);
-        }
-        log_time(this);
-        free(this);
+    if (!this) {
+        return;
     }
+    log_time(this);
+    if (this->handle) {
+        qkd_close(this->handle);
+        this->handle = NULL;
+    }
+    free(this);
 }
 
 METHOD(key_exchange_t, get_method, key_exchange_method_t,
        private_qkd_kex_t *this) {
-    DBG1(DBG_LIB, "QKD_plugin: get_method()");
     return this->method;
 }
+
+#ifdef TESTABLE_KE
+METHOD(key_exchange_t, set_seed, bool, private_qkd_kex_t *this, chunk_t value,
+       drbg_t *drbg) {
+    /* Key material comes from the QKD system, so it cannot be seeded. */
+    return FALSE;
+}
+#endif
 
 qkd_kex_t *qkd_kex_create(key_exchange_method_t method) {
     private_qkd_kex_t *this;
 
-    DBG1(DBG_LIB, "QKD_plugin: qkd_kex_create called with method %d", method);
+    DBG2(DBG_LIB, "QKD_plugin: qkd_kex_create called with method %d", method);
 
     if (method != KE_QKD) {
         DBG1(DBG_LIB, "QKD_plugin: unsupported key exchange method");
@@ -327,26 +358,28 @@ qkd_kex_t *qkd_kex_create(key_exchange_method_t method) {
                          .destroy = _destroy,
                          .get_public_key = _get_public_key,
                          .set_public_key = _set_public_key,
-                         .set_seed = (void *)return_false,
+#ifdef TESTABLE_KE
+                         .set_seed = _set_seed,
+#endif
                      },
-                 .shared_secret = chunk_empty,
              },
-         .method = method, .handle = NULL, .key_retrieved = false);
+         .method = method, .handle = NULL, .role = QKD_ROLE_UNKNOWN,
+         .key_retrieved = FALSE);
 
+#ifdef QKD_ENABLE_TIMING_LOG
     gettimeofday(&this->create_time, NULL);
+#endif
 
     if (!qkd_open(&this->handle)) {
         free(this);
         return NULL;
     }
 
-    if (is_etsi_004_mode()) {
-        DBG1(DBG_LIB,
-             "QKD_plugin: key exchange object created (ETSI 004 mode)");
-    } else {
-        DBG1(DBG_LIB,
-             "QKD_plugin: key exchange object created (ETSI 014 mode)");
-    }
+#ifdef ETSI_004_API
+    DBG1(DBG_LIB, "QKD_plugin: key exchange object created (ETSI 004 mode)");
+#else
+    DBG1(DBG_LIB, "QKD_plugin: key exchange object created (ETSI 014 mode)");
+#endif
 
     return &this->public;
 }

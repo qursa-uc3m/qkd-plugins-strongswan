@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Copyright (C) 2024 Javier Blanco-Romero @fj-blanco (UC3M, QURSA project)
  */
@@ -8,9 +9,15 @@
 
 #include "qkd_kem_plugin.h"
 #include "qkd_kem.h"
+#include <openssl/crypto.h>
 
 #include <crypto/proposal/proposal_keywords.h>
 #include <library.h>
+
+/* Secure heap sized for a handful of concurrent exchanges; must be a power of
+ * two and is rounded up to a page by OpenSSL. */
+#define QKD_SECURE_HEAP_SIZE (1 << 17)
+#define QKD_SECURE_HEAP_MIN_ALLOC (1 << 5)
 
 typedef struct private_qkd_kem_plugin_t private_qkd_kem_plugin_t;
 
@@ -62,6 +69,33 @@ static void register_algorithm_names(void) {
     DBG1(DBG_LIB, "QKD_KEM_plugin: registered QKD-KEM algorithm names");
 }
 
+/*
+ * Note: strongSwan's proposal_keywords_t offers register_token() but no way to
+ * remove a token again, so the names above necessarily outlive a plugin
+ * unload. Nothing can be done about that from here.
+ */
+
+/**
+ * Make OPENSSL_secure_malloc() actually use a secure heap.
+ *
+ * Without this the shared secrets fall back to plain malloc: no mlock, so they
+ * can reach swap or a core dump. Failure is not fatal, it just restores the
+ * previous behaviour.
+ */
+static void init_secure_heap(void) {
+    if (CRYPTO_secure_malloc_initialized()) {
+        return;
+    }
+    if (CRYPTO_secure_malloc_init(QKD_SECURE_HEAP_SIZE,
+                                  QKD_SECURE_HEAP_MIN_ALLOC) != 1) {
+        DBG1(DBG_LIB, "QKD_KEM_plugin: could not enable OpenSSL's secure heap; "
+                      "shared secrets will use regular heap memory");
+        return;
+    }
+    DBG2(DBG_LIB, "QKD_KEM_plugin: OpenSSL secure heap enabled (%d bytes)",
+         QKD_SECURE_HEAP_SIZE);
+}
+
 METHOD(plugin_t, get_name, char *, private_qkd_kem_plugin_t *this) {
     return "qkd-kem";
 }
@@ -93,12 +127,22 @@ METHOD(plugin_t, get_features, int, private_qkd_kem_plugin_t *this,
 
     *features = f;
     DBG1(DBG_LIB, "QKD_KEM_plugin: QKD-KEM plugin providing %d features",
-         countof(f));
+         (int)countof(f));
     return countof(f);
 }
 
 METHOD(plugin_t, destroy, void, private_qkd_kem_plugin_t *this) {
     DBG2(DBG_LIB, "QKD_KEM_plugin: destroying QKD-KEM plugin");
+
+    qkd_kem_deinit();
+
+    /*
+     * OpenSSL's secure heap is deliberately left alone. It is process-wide, and
+     * anything else inside charon may still hold allocations in it, so calling
+     * CRYPTO_secure_malloc_done() from a plugin's destroy would be worse than
+     * leaving it mapped until the process exits.
+     */
+
     free(this);
 }
 
@@ -119,6 +163,20 @@ plugin_t *qkd_kem_plugin_create(void) {
 
     if (!this) {
         DBG1(DBG_LIB, "QKD_KEM_plugin: INIT failed");
+        return NULL;
+    }
+
+    init_secure_heap();
+
+    /*
+     * Load the provider before registering anything. proposal_keywords_t has
+     * no way to remove a token again (see the note above), so a plugin that is
+     * going to fail must not leave its algorithm names behind in charon.
+     */
+    if (!qkd_kem_init()) {
+        DBG1(DBG_LIB, "QKD_KEM_plugin: QKD-KEM provider unavailable, the "
+                      "plugin will not be loaded");
+        free(this);
         return NULL;
     }
 

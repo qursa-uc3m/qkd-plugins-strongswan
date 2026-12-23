@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MIT */
 /*
  * Copyright (C) 2024 Javier Blanco-Romero @fj-blanco (UC3M, QURSA project)
  */
@@ -15,9 +16,19 @@
 
 #include <plugins/plugin.h>
 
-enum qkd_key_exchange_method_t {
-    KE_QKD = 65516,
-};
+/**
+ * Key exchange method identifier for pure QKD.
+ *
+ * Single definition for the whole plugin: it used to be declared both as an
+ * enumerator here (65516) and as a macro in qkd_kex.h (65535). The macro always
+ * won, so 65535 is the value that has ever been on the wire; changing it now
+ * would break interoperability with already deployed peers.
+ *
+ * The value lives in the IKEv2 private use range for transform type 4
+ * (1024-65535, RFC 7296). It is not registered with IANA, so both peers must
+ * run this plugin.
+ */
+#define KE_QKD 65535
 
 typedef struct qkd_plugin_t qkd_plugin_t;
 
