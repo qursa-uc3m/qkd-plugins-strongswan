@@ -660,8 +660,6 @@ bool qkd_get_key(qkd_handle_t handle) {
     char uuid_str[37]; // 36 chars + null terminator
     decode_UUID(handle->key_id.ptr, uuid_str);
 
-    DBG1(DBG_LIB, "QKD_plugin: Converted key ID for API: %s", uuid_str);
-
     key_ids.key_IDs[0].key_ID = duplicate_string(uuid_str);
     if (!key_ids.key_IDs[0].key_ID) {
         free(key_ids.key_IDs);
