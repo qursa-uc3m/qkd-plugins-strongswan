@@ -44,23 +44,16 @@ libstrongswan_qkd_kem_la_SOURCES = \
 libstrongswan_qkd_kem_la_LDFLAGS = \
 	$(AM_LDFLAGS) \
 	-module -avoid-version \
-	-export-symbols-regex '^qkd_kem_plugin_create$$'
+	-export-symbols-regex '^qkd_kem_plugin_(create|version)$$'
 
 libstrongswan_qkd_kem_la_LIBADD = $(OPENSSL_LIBS)
 
-# ---------------------------------------------------------------------------
-# Tests
-#
-# Encapsulation and decapsulation need the qkd-kem provider and a live QKD
-# backend, so the full exchange stays in the end-to-end docker test. This
-# covers what is reachable before the provider is called: the algorithm name
-# table, the bounds put on peer-controlled payloads, and the invariant that a
-# cleared buffer is never served to IKE or to the peer. The test includes
-# qkd_kem.c to reach its statics, so it is the only source listed.
-# ---------------------------------------------------------------------------
-check_PROGRAMS = tests/test_qkd_kem
+check_PROGRAMS = tests/test_qkd_kem tests/test_provider
 TESTS = $(check_PROGRAMS)
 
 tests_test_qkd_kem_SOURCES = tests/test_qkd_kem.c
 tests_test_qkd_kem_CPPFLAGS = $(AM_CPPFLAGS) -I$(srcdir)
 tests_test_qkd_kem_LDADD = $(OPENSSL_LIBS) $(STRONGSWAN_LIBS)
+
+tests_test_provider_SOURCES = tests/test_provider.c
+tests_test_provider_LDADD = $(STRONGSWAN_LIBS)

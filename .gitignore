@@ -34,6 +34,7 @@ m4/lt~obsolete.m4
 # Test binaries and the automake test harness output
 src/qkd/tests/test_qkd_kex
 src/qkd-kem/tests/test_qkd_kem
+src/qkd-kem/tests/test_provider
 *.log
 *.trs
 

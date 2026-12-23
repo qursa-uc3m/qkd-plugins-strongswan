@@ -10,50 +10,46 @@ permissions:
   contents: read
 
 env:
-  STRONGSWAN_VERSION: "6.0.0"
+  STRONGSWAN_VERSION: "6.2.0"
 
 jobs:
-  # Builds every supported combination of initiation mode and ETSI API version.
-  # These are compile-time options that produce genuinely different code, so a
-  # green build on one of them says nothing about the others.
   build:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    container: ${{ matrix.profile == 'legacy' && 'ubuntu:22.04' || 'debian:trixie-slim' }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - mode: client
-            api: "014"
-          - mode: client
-            api: "004"
-          - mode: server
-            api: "014"
-          # server + 004 is rejected by configure on purpose; see reject-invalid.
-
+          - {mode: client, api: "014", profile: modern, provider: "0.3.0"}
+          - {mode: server, api: "014", profile: modern, provider: "0.3.0"}
+          - {mode: client, api: "004", profile: modern, provider: "0.3.0"}
+          - {mode: client, api: "014", profile: modern, provider: "0.2.0"}
+          - {mode: client, api: "014", profile: legacy, provider: "0.1.2"}
     steps:
-      - uses: actions/checkout@v4
-
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential autoconf automake libtool pkg-config \
-            gettext gperf flex bison libgmp-dev libssl-dev uuid-dev cmake git
-
-      - name: Cache strongSwan
-        id: cache-strongswan
-        uses: actions/cache@v4
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential autoconf automake \
+            libtool pkg-config libgmp-dev libssl-dev uuid-dev cmake git ca-certificates curl
+      - uses: actions/checkout@v6
+      - uses: actions/checkout@v6
         with:
-          path: ~/strongswan-install
-          key: strongswan-${{ env.STRONGSWAN_VERSION }}-${{ runner.os }}-v1
+          repository: qursa-uc3m/qkd-etsi-api-c-wrapper
+          ref: 666ecd471284e5e18bf906afbf3e9f67c6aef929
+          path: wrapper
+      - uses: actions/checkout@v6
+        with:
+          repository: qursa-uc3m/qkd-kem-provider
+          ref: ${{ matrix.provider }}
+          path: provider
 
       - name: Build strongSwan with development headers
-        if: steps.cache-strongswan.outputs.cache-hit != 'true'
         run: |
-          git clone --depth 1 --branch "$STRONGSWAN_VERSION" \
-            https://github.com/strongswan/strongswan.git /tmp/strongswan
-          cd /tmp/strongswan
-          ./autogen.sh
+          cd /tmp
+          curl -fsSL --retry 3 "https://download.strongswan.org/strongswan-$STRONGSWAN_VERSION.tar.gz" -o swan.tar.gz
+          echo "d405b2e3e741a2b97bd12e283dc7ab92af343f6372bd73c22a4c5c9293730557  swan.tar.gz" | sha256sum -c -
+          tar xzf swan.tar.gz
+          cd "strongswan-$STRONGSWAN_VERSION"
           ./configure --prefix=/usr --libdir=/usr/lib --libexecdir=/usr/lib \
             --sysconfdir=/etc --with-dev-headers=/usr/include/strongswan \
             --disable-defaults --enable-openssl --enable-pem --enable-pkcs1 \
@@ -61,21 +57,26 @@ jobs:
             --enable-random --enable-kernel-netlink --enable-socket-default \
             --enable-vici --enable-swanctl --enable-charon --enable-ikev2
           make -j"$(nproc)"
-          make DESTDIR=~/strongswan-install install
+          make install
 
-      - name: Install strongSwan into the runner
-        run: sudo cp -a ~/strongswan-install/. /
-
-      - name: Build the QKD ETSI API wrapper
+      - name: Build liboqs for the legacy provider
+        if: matrix.profile == 'legacy'
         run: |
-          git clone --depth 1 https://github.com/qursa-uc3m/qkd-etsi-api-c-wrapper.git \
-            /tmp/wrapper
-          cmake -S /tmp/wrapper -B /tmp/wrapper/build \
-            -DCMAKE_INSTALL_PREFIX=/usr/local \
-            -DENABLE_ETSI004=ON -DENABLE_ETSI014=ON -DBUILD_TESTS=OFF
-          cmake --build /tmp/wrapper/build -j"$(nproc)"
-          sudo cmake --install /tmp/wrapper/build
-          sudo ldconfig
+          git clone --depth 1 --branch 0.12.0 https://github.com/open-quantum-safe/liboqs.git /tmp/oqs
+          cmake -S /tmp/oqs -B /tmp/liboqs -DOQS_MINIMAL_BUILD=KEM_ml_kem_768 \
+            -DOQS_BUILD_ONLY_LIB=ON -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+          cmake --build /tmp/liboqs -j4
+          cmake --install /tmp/liboqs
+
+      - name: Build the wrapper and provider
+        run: |
+          cmake -S wrapper -B /tmp/wrapper -DENABLE_ETSI004=ON -DENABLE_ETSI014=ON
+          cmake --build /tmp/wrapper -j4
+          cmake --install /tmp/wrapper
+          ldconfig
+          cmake -S provider -B /tmp/provider -DETSI_014_API=OFF -DETSI_${{ matrix.api }}_API=ON \
+            -DQKD_KEY_ID_CH=${{ matrix.mode == 'client' && 'ON' || 'OFF' }}
+          cmake --build /tmp/provider -j4 --target qkdkemprovider
 
       - name: autoreconf
         run: autoreconf -i
@@ -91,10 +92,16 @@ jobs:
       - name: make (warnings are errors)
         run: make CFLAGS="-g -O2 -Werror"
 
-      # The unit tests need no KME and no provider, but their expectations
-      # differ per initiation mode and ETSI API version, so they run in every
-      # leg of the matrix rather than once.
       - name: make check
+        env:
+          OPENSSL_MODULES: /tmp/provider/lib
+          QKD_TEST_PROFILE: ${{ matrix.profile }}
+          QKD_MASTER_KME_HOSTNAME: master.example
+          QKD_SLAVE_KME_HOSTNAME: slave.example
+          QKD_MASTER_SAE: alice
+          QKD_SLAVE_SAE: bob
+          QKD_SOURCE_URI: source.example
+          QKD_DEST_URI: destination.example
         run: |
           set -eu
           if ! make check CFLAGS="-g -O2 -Werror"; then
@@ -104,13 +111,24 @@ jobs:
             exit 1
           fi
 
-      - name: Check that only the plugin entry points are exported
+      - name: Reject unavailable providers
+        if: matrix.provider == '0.3.0'
+        working-directory: src/qkd-kem
+        env:
+          OPENSSL_MODULES: /tmp/provider/lib
+          QKD_TEST_PROFILE: missing
+        run: |
+          QKDKEM_INNER_PROPERTIES=provider=missing tests/test_provider
+          QKD_KEM_LOAD_OQS=1 tests/test_provider
+
+      - name: Check the plugin exports
         run: |
           set -eu
           for so in src/qkd/.libs/libstrongswan-qkd.so \
                     src/qkd-kem/.libs/libstrongswan-qkd-kem.so; do
-            [ -f "$so" ] || continue
+            test -f "$so"
             echo "== $so"
+            nm -D --defined-only "$so" | grep ' D .*_plugin_version$'
             exported=$(nm -D --defined-only "$so" | grep -c ' T ')
             nm -D --defined-only "$so" | grep ' T '
             if [ "$exported" -ne 1 ]; then

@@ -63,14 +63,14 @@ plugin_LTLIBRARIES = libstrongswan-qkd.la
 libstrongswan_qkd_la_SOURCES = \
 	qkd_plugin.h qkd_plugin.c
 
-# Only the plugin entry point is exported: the adapter's qkd_open/qkd_close/
+# Export only the constructor and version. the adapter's qkd_open/qkd_close/
 # qkd_get_key names are generic enough to collide with another plugin loaded
 # into the same charon.
 libstrongswan_qkd_la_LDFLAGS = \
 	$(AM_LDFLAGS) \
 	$(QKD_ETSI_API_RPATH) \
 	-module -avoid-version \
-	-export-symbols-regex '^qkd_plugin_create$$'
+	-export-symbols-regex '^qkd_plugin_(create|version)$$'
 
 libstrongswan_qkd_la_LIBADD = libqkd-etsi-adapter.la
 

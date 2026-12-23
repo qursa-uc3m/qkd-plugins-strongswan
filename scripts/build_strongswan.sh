@@ -8,7 +8,7 @@ set -euo pipefail
 SCRIPT_NAME="$(basename "$0")"
 
 # Defaults
-STRONGSWAN_VERSION="6.0.0beta6"
+STRONGSWAN_VERSION="6.2.0"
 INSTALL_PREFIX="/usr"
 SYSCONFDIR="/etc"
 LIBDIR=""
@@ -47,8 +47,6 @@ Options:
 Anything after '--' is appended verbatim to strongSwan's ./configure.
 
 Notes:
-  * The default version is a BETA release. Pass -v with a stable tag if you
-    need a release build.
   * liboqs: strongSwan's oqs plugin needs liboqs, which this script does not
     install. By default (--oqs auto) it is enabled only when liboqs is detected
     and silently skipped otherwise; the QKD plugins in this repository do not
@@ -168,8 +166,7 @@ echo "Building strongSwan from $REPO_URL (version: $STRONGSWAN_VERSION)"
 
 case "$STRONGSWAN_VERSION" in
     *beta*|*alpha*|*rc*)
-        warn "$STRONGSWAN_VERSION is a pre-release (beta/rc). It is the default of this"
-        warn "script but it is not a stable strongSwan release; pass -v <tag> to change it."
+        warn "$STRONGSWAN_VERSION is a pre-release."
         ;;
 esac
 
@@ -409,6 +406,8 @@ CONFIGURE_ARGS=(
     "--with-dev-headers=$INSTALL_PREFIX/include/strongswan"
     --disable-defaults
     --enable-openssl
+    --enable-kdf
+    --enable-hmac
     --enable-pem
     --enable-pkcs1
     --enable-pkcs8
@@ -425,7 +424,13 @@ CONFIGURE_ARGS=(
 )
 
 if [ "$ENABLE_OQS" = "yes" ]; then
-    CONFIGURE_ARGS+=(--enable-oqs)
+    if grep -q -- '--enable-oqs' ./configure; then
+        CONFIGURE_ARGS+=(--enable-oqs)
+    elif [ "$OQS_MODE" = yes ]; then
+        die "strongSwan $STRONGSWAN_VERSION does not provide the oqs plugin"
+    else
+        ENABLE_OQS=no
+    fi
 fi
 
 if [ "${#EXTRA_CONFIGURE_ARGS[@]}" -gt 0 ]; then
