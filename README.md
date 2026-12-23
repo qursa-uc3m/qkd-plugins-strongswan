@@ -13,6 +13,7 @@ This repository contains plugins for strongSwan that implement quantum key distr
   `EVP_PKEY_encapsulate`, none of which exist in 1.1.x.
 * **libuuid** (`uuid-dev`, `libuuid-devel`, `util-linux-libs`).
 * **autoconf, automake, libtool, pkg-config.**
+* **gettext, gperf, flex, bison**, to build strongSwan from Git.
 * [**qkd-etsi-api-c-wrapper**](https://github.com/qursa-uc3m/qkd-etsi-api-c-wrapper),
   for the `qkd` plugin.
 * [**qkd-kem-provider**](https://github.com/qursa-uc3m/qkd-kem-provider), for the
