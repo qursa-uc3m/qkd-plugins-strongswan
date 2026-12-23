@@ -3,7 +3,7 @@
 #
 
 AC_PREREQ([2.69])
-AC_INIT([qkd-plugins-strongswan], [1.0.0])
+AC_INIT([qkd-plugins-strongswan], [1.1.0])
 AC_CONFIG_AUX_DIR([build-aux])
 AC_CONFIG_MACRO_DIR([m4])
 dnl -Werror turns any future automake warning into a configure failure, so it

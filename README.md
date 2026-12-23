@@ -115,12 +115,27 @@ sudo make install
 make check
 ```
 
-The unit tests cover the key exchange role and retry logic against an in-memory
-adapter, so they need neither a KME nor the QKD-KEM provider. What they check
-depends on the initiation mode and ETSI API version the tree was configured
-with, so run them in each configuration you care about. The full exchange, with
-a real KME and provider, is covered by
-[qkd-ipsec-docker-test](https://github.com/qursa-uc3m/qkd-ipsec-docker-test).
+Unit tests run without a KME. To exercise the installed OpenSSL provider
+with the simulated wrapper, set the runtime variables below and run
+`QKD_TEST_PROFILE=modern make check` (or `legacy`). The modern test expects
+only the default inner provider. The test loads the newly built plugin
+and checks a two-peer ML-KEM-768 exchange and retry.
+
+## Tested profiles
+
+Both use strongSwan 6.2.0, plugins 1.1.0 and wrapper revision `666ecd4`.
+
+| Profile | OpenSSL | qkdkemprovider | ML-KEM |
+| --- | --- | --- | --- |
+| Legacy | 3.0 | 0.1.1 | liboqs 0.12.0 |
+| Modern | 3.5 | 0.2.0 or 0.3.0 | OpenSSL default provider |
+
+Match provider version, ETSI API and `QKD_KEY_ID_CH` on both peers. Set
+`QKD_KEY_ID_CH=ON` for client initiation (required for 004) and `OFF` for
+server initiation when building the provider. The plugin cannot change that
+setting. Upgrade both peers together. The 0.1.1 raw ML-KEM-768 share has
+a four-byte header that 0.2.0 removed. Mixed peers fail even though they
+use the same proposal name. Pure QKD does not use this provider.
 
 ## Runtime Configuration
 
@@ -133,8 +148,8 @@ never starts.** With systemd, set them in a drop-in
 
 | Variable | Required | Description |
 |---|---|---|
-| `QKD_MASTER_KME_HOSTNAME` | yes | KME the IKE **initiator** requests keys from |
-| `QKD_SLAVE_KME_HOSTNAME` | yes | KME the IKE **responder** retrieves keys from |
+| `QKD_MASTER_KME_HOSTNAME` | yes | KME the QKD master requests keys from |
+| `QKD_SLAVE_KME_HOSTNAME` | yes | KME the QKD slave retrieves keys from |
 | `QKD_MASTER_SAE` | yes | SAE ID of the master side |
 | `QKD_SLAVE_SAE` | yes | SAE ID of the slave side |
 | `QKD_BACKEND` | no | Backend label for logging (default `simulated`) |
@@ -179,7 +194,14 @@ the default is used.
 | Variable | Required | Description |
 |---|---|---|
 | `OPENSSL_MODULES` | no | Overrides the provider search path chosen at configure time |
-| `OPENSSL_CONF` | no | Standard OpenSSL configuration file |
+| `QKD_KEM_LOAD_OQS` | no | Set to `1` to require oqsprovider in the same module directory |
+| `QKDKEM_INNER_PROPERTIES` | no | Optional inner provider selection, e.g. `provider=default` (0.2.0+) |
+
+The plugin loads `default` and `qkdkemprovider` in a private OpenSSL
+context. A global `OPENSSL_CONF` does not activate modules there. Only
+available methods are registered. If none are available, the plugin
+fails to load. OpenSSL before 3.5 needs another inner provider for ML-KEM
+with qkdkemprovider 0.2.0 or later.
 
 ## Using the Plugins
 

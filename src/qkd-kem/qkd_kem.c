@@ -13,6 +13,8 @@
 #include <openssl/evp.h>
 #include <openssl/provider.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <utils/debug.h>
 
 #ifdef QKD_ENABLE_TIMING_LOG
@@ -48,23 +50,30 @@ typedef enum {
     QKD_KEM_ROLE_RESPONDER,
 } qkd_kem_role_t;
 
-/**
- * OpenSSL library context and QKD-KEM provider, shared by every exchange.
- *
- * These used to be created and torn down per key_exchange_t, which meant a
- * dlopen()/dlclose() of the provider module on every IKE_SA, every rekey and
- * every COOKIE or INVALID_KE_PAYLOAD retry -- with the provider's QKD backend
- * being brought up again each time, on the critical path of the negotiation.
- * Providers are meant to be loaded once per library context and kept; repeated
- * unloading of a module that may hold thread-local state or atexit handlers is
- * also a good way to crash a long-lived daemon.
- *
- * Set up once from qkd_kem_init() while the plugin loads (single-threaded) and
- * only read afterwards, so no locking is needed: a loaded OSSL_LIB_CTX and
- * OSSL_PROVIDER are safe for concurrent use from charon's worker threads.
- */
+/* Initialized once at plugin load, then shared by all exchanges. */
 static OSSL_LIB_CTX *qkd_libctx;
-static OSSL_PROVIDER *qkd_provider;
+static OSSL_PROVIDER *default_provider, *oqs_provider, *qkd_provider;
+
+static qkd_kem_method_t methods[] = {
+    {KE_QKD_FRODO_AES_L1, "qkd_frodoa1", "qkd_frodo640aes", FALSE},
+    {KE_QKD_FRODO_SHAKE_L1, "qkd_frodos1", "qkd_frodo640shake", FALSE},
+    {KE_QKD_FRODO_AES_L3, "qkd_frodoa3", "qkd_frodo976aes", FALSE},
+    {KE_QKD_FRODO_SHAKE_L3, "qkd_frodos3", "qkd_frodo976shake", FALSE},
+    {KE_QKD_FRODO_AES_L5, "qkd_frodoa5", "qkd_frodo1344aes", FALSE},
+    {KE_QKD_FRODO_SHAKE_L5, "qkd_frodos5", "qkd_frodo1344shake", FALSE},
+    {KE_QKD_KYBER_L1, "qkd_kyber1", "qkd_kyber512", FALSE},
+    {KE_QKD_KYBER_L3, "qkd_kyber3", "qkd_kyber768", FALSE},
+    {KE_QKD_KYBER_L5, "qkd_kyber5", "qkd_kyber1024", FALSE},
+    {KE_QKD_MLKEM_L1, "qkd_mlkem1", "qkd_mlkem512", FALSE},
+    {KE_QKD_MLKEM_L3, "qkd_mlkem3", "qkd_mlkem768", FALSE},
+    {KE_QKD_MLKEM_L5, "qkd_mlkem5", "qkd_mlkem1024", FALSE},
+    {KE_QKD_BIKE_L1, "qkd_bike1", "qkd_bikel1", FALSE},
+    {KE_QKD_BIKE_L3, "qkd_bike3", "qkd_bikel3", FALSE},
+    {KE_QKD_BIKE_L5, "qkd_bike5", "qkd_bikel5", FALSE},
+    {KE_QKD_HQC_L1, "qkd_hqc1", "qkd_hqc128", FALSE},
+    {KE_QKD_HQC_L3, "qkd_hqc3", "qkd_hqc192", FALSE},
+    {KE_QKD_HQC_L5, "qkd_hqc5", "qkd_hqc256", FALSE},
+};
 
 struct private_qkd_kem_t {
     qkd_kem_t public;
@@ -160,133 +169,102 @@ static inline void log_time(private_qkd_kem_t *this) { (void)this; }
 #endif /* QKD_ENABLE_TIMING_LOG */
 
 static const char *get_kem_name(key_exchange_method_t method) {
-    DBG1(DBG_LIB, "QKD-KEM plugin: get_kem_name called with method %d", method);
-    uint32_t method_number = (uint32_t)method;
-    switch (method_number) {
-    case KE_QKD_FRODO_AES_L1:
-        return "qkd_frodo640aes";
-    case KE_QKD_FRODO_SHAKE_L1:
-        return "qkd_frodo640shake";
-    case KE_QKD_FRODO_AES_L3:
-        return "qkd_frodo976aes";
-    case KE_QKD_FRODO_SHAKE_L3:
-        return "qkd_frodo976shake";
-    case KE_QKD_FRODO_AES_L5:
-        return "qkd_frodo1344aes";
-    case KE_QKD_FRODO_SHAKE_L5:
-        return "qkd_frodo1344shake";
-    case KE_QKD_KYBER_L1:
-        return "qkd_kyber512";
-    case KE_QKD_KYBER_L3:
-        return "qkd_kyber768";
-    case KE_QKD_KYBER_L5:
-        return "qkd_kyber1024";
-    case KE_QKD_MLKEM_L1:
-        return "qkd_mlkem512";
-    case KE_QKD_MLKEM_L3:
-        return "qkd_mlkem768";
-    case KE_QKD_MLKEM_L5:
-        return "qkd_mlkem1024";
-    case KE_QKD_BIKE_L1:
-        return "qkd_bikel1";
-    case KE_QKD_BIKE_L3:
-        return "qkd_bikel3";
-    case KE_QKD_BIKE_L5:
-        return "qkd_bikel5";
-    case KE_QKD_HQC_L1:
-        return "qkd_hqc128";
-    case KE_QKD_HQC_L3:
-        return "qkd_hqc192";
-    case KE_QKD_HQC_L5:
-        return "qkd_hqc256";
-    default:
-        return NULL;
+    for (size_t i = 0; i < countof(methods); i++) {
+        if (methods[i].method == method) {
+            return methods[i].name;
+        }
     }
+    return NULL;
 }
 
-/**
- * Load the QKD-KEM provider into our library context.
- *
- * Returns the provider reference, which the caller owns and must release with
- * OSSL_PROVIDER_unload(). Dropping it (as this function used to) leaks the
- * provider and its dlopen handle on every single key exchange, because
- * OSSL_LIB_CTX_free() cannot free a provider whose refcount is still held.
- */
-static OSSL_PROVIDER *load_provider_to_context(OSSL_LIB_CTX *libctx,
-                                               const char *modulename) {
-    OSSL_PROVIDER *provider;
-    char *config_file, *modules_dir;
+/* Both provider generations list usable KEMs via TLS-GROUP. Fetching the
+ * outer EVP key manager alone also finds groups with no inner KEM. */
+static int record_group(const OSSL_PARAM params[], void *unused) {
+    const OSSL_PARAM *p = OSSL_PARAM_locate_const(
+        params, OSSL_CAPABILITY_TLS_GROUP_ALG);
+    const char *name;
 
-    DBG1(DBG_LIB, "QKD-KEM plugin: loading provider '%s'", modulename);
-
-    config_file = getenv("OPENSSL_CONF");
-    modules_dir = getenv("OPENSSL_MODULES");
-    DBG1(DBG_LIB, "QKD-KEM: OPENSSL_CONF=%s",
-         config_file ? config_file : "not set");
-    DBG1(DBG_LIB, "QKD-KEM: OPENSSL_MODULES=%s",
-         modules_dir ? modules_dir : "not set");
-
-    if (!libctx) {
-        DBG1(DBG_LIB, "QKD-KEM: OpenSSL library context is NULL");
-        return NULL;
+    if (!p || !OSSL_PARAM_get_utf8_string_ptr(p, &name) || !name) {
+        return 0;
     }
-
-    if (!modules_dir &&
-        !OSSL_PROVIDER_set_default_search_path(libctx, QKD_KEM_PROVIDER_DIR)) {
-        DBG1(DBG_LIB, "QKD-KEM: failed to set provider search path to '%s'",
-             QKD_KEM_PROVIDER_DIR);
-        return NULL;
+    for (size_t i = 0; i < countof(methods); i++) {
+        if (strcmp(methods[i].name, name) == 0) {
+            methods[i].available = TRUE;
+            break;
+        }
     }
+    return 1;
+}
 
-    provider = OSSL_PROVIDER_load(libctx, modulename);
+const qkd_kem_method_t *qkd_kem_methods(size_t *count) {
+    *count = countof(methods);
+    return methods;
+}
+
+static OSSL_PROVIDER *load_provider(const char *name) {
+    OSSL_PROVIDER *provider = OSSL_PROVIDER_load(qkd_libctx, name);
     if (!provider) {
-        DBG1(DBG_LIB, "QKD-KEM: failed to load provider '%s'", modulename);
-        return NULL;
+        DBG1(DBG_LIB, "QKD-KEM: could not load OpenSSL provider '%s'", name);
     }
-
-    if (!OSSL_PROVIDER_available(libctx, modulename)) {
-        DBG1(DBG_LIB, "QKD-KEM: provider '%s' is not available after loading",
-             modulename);
-        OSSL_PROVIDER_unload(provider);
-        return NULL;
-    }
-
     return provider;
 }
 
 bool qkd_kem_init(void) {
+    const char *oqs = getenv("QKD_KEM_LOAD_OQS");
+
     if (qkd_libctx) {
         return TRUE;
     }
-
     qkd_libctx = OSSL_LIB_CTX_new();
     if (!qkd_libctx) {
-        DBG1(DBG_LIB,
-             "QKD-KEM plugin: Failed to create OpenSSL library context");
         return FALSE;
     }
-
-    qkd_provider = load_provider_to_context(qkd_libctx, "qkdkemprovider");
-    if (!qkd_provider) {
-        DBG1(DBG_LIB, "QKD-KEM plugin: Failed to load QKD-KEM provider");
-        OSSL_LIB_CTX_free(qkd_libctx);
-        qkd_libctx = NULL;
-        return FALSE;
+    if (!getenv("OPENSSL_MODULES") &&
+        !OSSL_PROVIDER_set_default_search_path(qkd_libctx, QKD_KEM_PROVIDER_DIR)) {
+        DBG1(DBG_LIB, "QKD-KEM: invalid provider directory %s", QKD_KEM_PROVIDER_DIR);
+        goto error;
     }
-
+    /* Explicitly loading a provider disables OpenSSL's default fallback. */
+    default_provider = load_provider("default");
+    if (!default_provider) {
+        goto error;
+    }
+    if (oqs && strcmp(oqs, "1") == 0) {
+        oqs_provider = load_provider("oqsprovider");
+        if (!oqs_provider) {
+            goto error;
+        }
+    }
+    qkd_provider = load_provider("qkdkemprovider");
+    if (!qkd_provider ||
+        !OSSL_PROVIDER_get_capabilities(qkd_provider, "TLS-GROUP", record_group, NULL)) {
+        goto error;
+    }
     return TRUE;
+
+error:
+    qkd_kem_deinit();
+    return FALSE;
 }
 
 void qkd_kem_deinit(void) {
-    /* The provider holds a reference on the context, so it goes first. */
+    for (size_t i = 0; i < countof(methods); i++) {
+        methods[i].available = FALSE;
+    }
     if (qkd_provider) {
         OSSL_PROVIDER_unload(qkd_provider);
         qkd_provider = NULL;
     }
-    if (qkd_libctx) {
-        OSSL_LIB_CTX_free(qkd_libctx);
-        qkd_libctx = NULL;
+    if (oqs_provider) {
+        OSSL_PROVIDER_unload(oqs_provider);
+        oqs_provider = NULL;
     }
+    if (default_provider) {
+        OSSL_PROVIDER_unload(default_provider);
+        default_provider = NULL;
+    }
+    OSSL_LIB_CTX_free(qkd_libctx);
+    qkd_libctx = NULL;
 }
 
 static bool encaps_shared_secret(private_qkd_kem_t *this, chunk_t value) {
@@ -742,10 +720,6 @@ qkd_kem_t *qkd_kem_create(key_exchange_method_t method) {
          .shared_secret_alloc = 0);
 
 #ifdef QKD_ENABLE_TIMING_LOG
-    /* Started before the setup below rather than after it, so a record covers
-     * everything this object does. It used to be taken last, which left the
-     * provider load out of the measurement entirely. This matches what
-     * qkd_kex.c does around qkd_open(). */
     gettimeofday(&this->create_time, NULL);
 #endif
 

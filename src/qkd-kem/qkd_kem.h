@@ -89,6 +89,14 @@ struct qkd_kem_t {
     key_exchange_t ke;
 };
 
+typedef struct {
+    key_exchange_method_t method;
+    char *token;
+    const char *name;
+    bool available;
+} qkd_kem_method_t;
+
+const qkd_kem_method_t *qkd_kem_methods(size_t *count);
 qkd_kem_t *qkd_kem_create(key_exchange_method_t method);
 
 /**

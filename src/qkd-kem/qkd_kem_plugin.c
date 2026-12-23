@@ -23,57 +23,34 @@ typedef struct private_qkd_kem_plugin_t private_qkd_kem_plugin_t;
 
 struct private_qkd_kem_plugin_t {
     qkd_kem_plugin_t public;
+    plugin_feature_t *features;
+    int count;
 };
 
-static void register_algorithm_names(void) {
+static bool register_methods(private_qkd_kem_plugin_t *this) {
+    size_t count;
+    const qkd_kem_method_t *methods = qkd_kem_methods(&count);
     proposal_keywords_t *proposal = lib->proposal;
 
-    /* Register QKD-KEM key exchange methods */
-    proposal->register_token(proposal, "qkd_frodoa1", KEY_EXCHANGE_METHOD,
-                             KE_QKD_FRODO_AES_L1, 0);
-    proposal->register_token(proposal, "qkd_frodos1", KEY_EXCHANGE_METHOD,
-                             KE_QKD_FRODO_SHAKE_L1, 0);
-    proposal->register_token(proposal, "qkd_frodoa3", KEY_EXCHANGE_METHOD,
-                             KE_QKD_FRODO_AES_L3, 0);
-    proposal->register_token(proposal, "qkd_frodos3", KEY_EXCHANGE_METHOD,
-                             KE_QKD_FRODO_SHAKE_L3, 0);
-    proposal->register_token(proposal, "qkd_frodoa5", KEY_EXCHANGE_METHOD,
-                             KE_QKD_FRODO_AES_L5, 0);
-    proposal->register_token(proposal, "qkd_frodos5", KEY_EXCHANGE_METHOD,
-                             KE_QKD_FRODO_SHAKE_L5, 0);
-    proposal->register_token(proposal, "qkd_kyber1", KEY_EXCHANGE_METHOD,
-                             KE_QKD_KYBER_L1, 0);
-    proposal->register_token(proposal, "qkd_kyber3", KEY_EXCHANGE_METHOD,
-                             KE_QKD_KYBER_L3, 0);
-    proposal->register_token(proposal, "qkd_kyber5", KEY_EXCHANGE_METHOD,
-                             KE_QKD_KYBER_L5, 0);
-    proposal->register_token(proposal, "qkd_mlkem1", KEY_EXCHANGE_METHOD,
-                             KE_QKD_MLKEM_L1, 0);
-    proposal->register_token(proposal, "qkd_mlkem3", KEY_EXCHANGE_METHOD,
-                             KE_QKD_MLKEM_L3, 0);
-    proposal->register_token(proposal, "qkd_mlkem5", KEY_EXCHANGE_METHOD,
-                             KE_QKD_MLKEM_L5, 0);
-    proposal->register_token(proposal, "qkd_bike1", KEY_EXCHANGE_METHOD,
-                             KE_QKD_BIKE_L1, 0);
-    proposal->register_token(proposal, "qkd_bike3", KEY_EXCHANGE_METHOD,
-                             KE_QKD_BIKE_L3, 0);
-    proposal->register_token(proposal, "qkd_bike5", KEY_EXCHANGE_METHOD,
-                             KE_QKD_BIKE_L5, 0);
-    proposal->register_token(proposal, "qkd_hqc1", KEY_EXCHANGE_METHOD,
-                             KE_QKD_HQC_L1, 0);
-    proposal->register_token(proposal, "qkd_hqc3", KEY_EXCHANGE_METHOD,
-                             KE_QKD_HQC_L3, 0);
-    proposal->register_token(proposal, "qkd_hqc5", KEY_EXCHANGE_METHOD,
-                             KE_QKD_HQC_L5, 0);
-
-    DBG1(DBG_LIB, "QKD_KEM_plugin: registered QKD-KEM algorithm names");
+    this->features = calloc(count + 1, sizeof(*this->features));
+    if (!this->features) {
+        return FALSE;
+    }
+    this->features[this->count++] = PLUGIN_REGISTER(KE, qkd_kem_create);
+    for (size_t i = 0; i < count; i++) {
+        if (methods[i].available) {
+            this->features[this->count++] = PLUGIN_PROVIDE(KE, methods[i].method);
+            proposal->register_token(proposal, methods[i].token,
+                                     KEY_EXCHANGE_METHOD, methods[i].method, 0);
+        }
+    }
+    if (this->count == 1) {
+        DBG1(DBG_LIB, "QKD-KEM: no usable KEMs. Check the inner provider "
+                      "and QKDKEM_INNER_PROPERTIES");
+        return FALSE;
+    }
+    return TRUE;
 }
-
-/*
- * Note: strongSwan's proposal_keywords_t offers register_token() but no way to
- * remove a token again, so the names above necessarily outlive a plugin
- * unload. Nothing can be done about that from here.
- */
 
 /**
  * Make OPENSSL_secure_malloc() actually use a secure heap.
@@ -102,38 +79,14 @@ METHOD(plugin_t, get_name, char *, private_qkd_kem_plugin_t *this) {
 
 METHOD(plugin_t, get_features, int, private_qkd_kem_plugin_t *this,
        plugin_feature_t *features[]) {
-    static plugin_feature_t f[] = {
-        /* QKD-KEM key exchange methods */
-        PLUGIN_REGISTER(KE, qkd_kem_create),
-        PLUGIN_PROVIDE(KE, KE_QKD_FRODO_AES_L1),
-        PLUGIN_PROVIDE(KE, KE_QKD_FRODO_SHAKE_L1),
-        PLUGIN_PROVIDE(KE, KE_QKD_FRODO_AES_L3),
-        PLUGIN_PROVIDE(KE, KE_QKD_FRODO_SHAKE_L3),
-        PLUGIN_PROVIDE(KE, KE_QKD_FRODO_AES_L5),
-        PLUGIN_PROVIDE(KE, KE_QKD_FRODO_SHAKE_L5),
-        PLUGIN_PROVIDE(KE, KE_QKD_KYBER_L1),
-        PLUGIN_PROVIDE(KE, KE_QKD_KYBER_L3),
-        PLUGIN_PROVIDE(KE, KE_QKD_KYBER_L5),
-        PLUGIN_PROVIDE(KE, KE_QKD_MLKEM_L1),
-        PLUGIN_PROVIDE(KE, KE_QKD_MLKEM_L3),
-        PLUGIN_PROVIDE(KE, KE_QKD_MLKEM_L5),
-        PLUGIN_PROVIDE(KE, KE_QKD_BIKE_L1),
-        PLUGIN_PROVIDE(KE, KE_QKD_BIKE_L3),
-        PLUGIN_PROVIDE(KE, KE_QKD_BIKE_L5),
-        PLUGIN_PROVIDE(KE, KE_QKD_HQC_L1),
-        PLUGIN_PROVIDE(KE, KE_QKD_HQC_L3),
-        PLUGIN_PROVIDE(KE, KE_QKD_HQC_L5),
-    };
-
-    *features = f;
-    DBG1(DBG_LIB, "QKD_KEM_plugin: QKD-KEM plugin providing %d features",
-         (int)countof(f));
-    return countof(f);
+    *features = this->features;
+    return this->count;
 }
 
 METHOD(plugin_t, destroy, void, private_qkd_kem_plugin_t *this) {
     DBG2(DBG_LIB, "QKD_KEM_plugin: destroying QKD-KEM plugin");
 
+    free(this->features);
     qkd_kem_deinit();
 
     /*
@@ -168,20 +121,10 @@ plugin_t *qkd_kem_plugin_create(void) {
 
     init_secure_heap();
 
-    /*
-     * Load the provider before registering anything. proposal_keywords_t has
-     * no way to remove a token again (see the note above), so a plugin that is
-     * going to fail must not leave its algorithm names behind in charon.
-     */
-    if (!qkd_kem_init()) {
-        DBG1(DBG_LIB, "QKD_KEM_plugin: QKD-KEM provider unavailable, the "
-                      "plugin will not be loaded");
-        free(this);
+    if (!qkd_kem_init() || !register_methods(this)) {
+        destroy(this);
         return NULL;
     }
-
-    /* Register algorithm names dynamically */
-    register_algorithm_names();
 
     DBG1(DBG_LIB, "QKD_KEM_plugin: plugin initialized successfully");
     return &this->public.plugin;
