@@ -24,7 +24,7 @@ jobs:
           - {mode: server, api: "014", profile: modern, provider: "0.3.0"}
           - {mode: client, api: "004", profile: modern, provider: "0.3.0"}
           - {mode: client, api: "014", profile: modern, provider: "0.2.0"}
-          - {mode: client, api: "014", profile: legacy, provider: "0.1.1"}
+          - {mode: client, api: "014", profile: legacy, provider: "0.1.2"}
     steps:
       - name: Install build dependencies
         run: |
@@ -110,6 +110,16 @@ jobs:
             find . -path '*tests*' -name '*.log' -print -exec cat {} \; || true
             exit 1
           fi
+
+      - name: Reject unavailable providers
+        if: matrix.provider == '0.3.0'
+        working-directory: src/qkd-kem
+        env:
+          OPENSSL_MODULES: /tmp/provider/lib
+          QKD_TEST_PROFILE: missing
+        run: |
+          QKDKEM_INNER_PROPERTIES=provider=missing tests/test_provider
+          QKD_KEM_LOAD_OQS=1 tests/test_provider
 
       - name: Check the plugin exports
         run: |

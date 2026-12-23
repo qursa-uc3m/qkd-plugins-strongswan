@@ -127,15 +127,18 @@ Both use strongSwan 6.2.0, plugins 1.1.0 and wrapper revision `666ecd4`.
 
 | Profile | OpenSSL | qkdkemprovider | ML-KEM |
 | --- | --- | --- | --- |
-| Legacy | 3.0 | 0.1.1 | liboqs 0.12.0 |
+| Legacy | 3.0 | 0.1.2 | liboqs 0.12.0 |
 | Modern | 3.5 | 0.2.0 or 0.3.0 | OpenSSL default provider |
 
 Match provider version, ETSI API and `QKD_KEY_ID_CH` on both peers. Set
 `QKD_KEY_ID_CH=ON` for client initiation (required for 004) and `OFF` for
 server initiation when building the provider. The plugin cannot change that
-setting. Upgrade both peers together. The 0.1.1 raw ML-KEM-768 share has
+setting. Upgrade both peers together. The 0.1.x raw ML-KEM-768 share has
 a four-byte header that 0.2.0 removed. Mixed peers fail even though they
 use the same proposal name. Pure QKD does not use this provider.
+
+If you run 0.1.1, update to 0.1.2. It keeps the old format and fixes a
+crash when the KME is unavailable.
 
 ## Runtime Configuration
 

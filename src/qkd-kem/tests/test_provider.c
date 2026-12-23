@@ -22,6 +22,12 @@ int main(void) {
         return 1;
     }
     lib->plugins->add_path(lib->plugins, ".libs");
+    if (streq(profile, "missing")) {
+        CHECK(!lib->plugins->load(lib->plugins, "qkd-kem!"));
+        CHECK(!lib->proposal->get_token(lib->proposal, "qkd_mlkem3"));
+        result = 0;
+        goto done;
+    }
     CHECK(lib->plugins->load(lib->plugins, "qkd-kem!"));
     CHECK(lib->proposal->get_token(lib->proposal, "qkd_mlkem3"));
     if (streq(profile, "modern")) {
