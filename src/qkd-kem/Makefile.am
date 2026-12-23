@@ -44,7 +44,7 @@ libstrongswan_qkd_kem_la_SOURCES = \
 libstrongswan_qkd_kem_la_LDFLAGS = \
 	$(AM_LDFLAGS) \
 	-module -avoid-version \
-	-export-symbols-regex '^qkd_kem_plugin_create$$'
+	-export-symbols-regex '^qkd_kem_plugin_(create|version)$$'
 
 libstrongswan_qkd_kem_la_LIBADD = $(OPENSSL_LIBS)
 

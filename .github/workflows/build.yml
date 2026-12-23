@@ -111,13 +111,14 @@ jobs:
             exit 1
           fi
 
-      - name: Check that only the plugin entry points are exported
+      - name: Check the plugin exports
         run: |
           set -eu
           for so in src/qkd/.libs/libstrongswan-qkd.so \
                     src/qkd-kem/.libs/libstrongswan-qkd-kem.so; do
-            [ -f "$so" ] || continue
+            test -f "$so"
             echo "== $so"
+            nm -D --defined-only "$so" | grep ' D .*_plugin_version$'
             exported=$(nm -D --defined-only "$so" | grep -c ' T ')
             nm -D --defined-only "$so" | grep ' T '
             if [ "$exported" -ne 1 ]; then

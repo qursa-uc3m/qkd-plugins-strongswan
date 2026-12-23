@@ -99,7 +99,12 @@ METHOD(plugin_t, destroy, void, private_qkd_kem_plugin_t *this) {
     free(this);
 }
 
-plugin_t *qkd_kem_plugin_create(void) {
+#ifdef PLUGIN_DEFINE
+PLUGIN_DEFINE(qkd_kem)
+#else
+plugin_t *qkd_kem_plugin_create(void)
+#endif
+{
     private_qkd_kem_plugin_t *this;
 
     DBG1(DBG_LIB, "QKD_KEM_plugin: plugin_create called");
